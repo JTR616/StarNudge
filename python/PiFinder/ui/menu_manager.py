@@ -174,6 +174,11 @@ class MenuManager:
         Loads any modules that need a bit of extra time
         like chart, so they are ready to go
         """
+        if not self.config_object.get_option("preload_ui", True):
+            # StarNudge: nobody is looking at a screen, so the chart and
+            # alignment screens load on first use instead of holding
+            # memory from boot.
+            return
         for module_def in collect_preloads():
             print(f"Preloading: {module_def['class']}")
             module_def["state"] = module_def["class"](

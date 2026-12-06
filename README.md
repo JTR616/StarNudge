@@ -1,3 +1,47 @@
+# StarNudge
+
+A low-cost, screenless plate-solving telescope finder: a Raspberry Pi 4, an
+IMX462 camera and (optionally) a BNO055 motion sensor in a printed case, driven
+entirely from a phone's web browser over the device's own Wi-Fi.
+
+**StarNudge is a fork of [PiFinder](https://github.com/brickbots/PiFinder)** and
+is not affiliated with or endorsed by the PiFinder project. All of the plate
+solving, catalogs and positioning are PiFinder's work; StarNudge removes the
+hardware it does not have and adds a phone-first interface. It is licensed
+GPL-3.0, the same as PiFinder (see [`LICENSE`](./LICENSE)).
+
+What StarNudge changes (branch `starnudge`):
+
+* **Phone page** at `http://starnudge.local/go` (also the front page): search,
+  "tonight's best", push-to arrows, focus, alignment, sites, clean shutdown.
+  Code: `python/PiFinder/starnudge_web.py`, `python/views/starnudge.html`.
+* **No GPS, keypad or screen needed.** The phone supplies the time; the location
+  is a saved site. PiFinder's own menus stay available on the Remote page.
+* **Fits a 1 GB Raspberry Pi 4.** The 131,000-entry WDS double-star catalog is
+  not loaded, rarely used screens load on demand, and compressed RAM swap
+  (zram) is enabled.
+* **Wi-Fi network `StarNudgeAP`, network name `starnudge`.**
+
+All of it is switched by options in `default_config.json` (`gps_type`,
+`keyboard_type`, `excluded_catalogs`, `preload_ui`, `starnudge_home`).
+
+**Install** on a Pi already running a PiFinder SD card image, with the Pi on a
+Wi-Fi network that has internet:
+
+```
+curl -sL https://raw.githubusercontent.com/JTR616/StarNudge/starnudge/starnudge_install.sh | bash
+sudo reboot
+```
+
+**Cedar Detect licensing:** the bundled Cedar Detect binaries are licensed to
+the PiFinder project (see below). That grant does not extend to this fork.
+StarNudge is a personal, non-commercial build; anyone distributing or selling
+it must arrange their own Cedar Detect license or build without it.
+
+The original PiFinder README follows.
+
+---
+
 # PiFinder™
 A plate solving telescope finder based around a Raspberry PI, imx296 camera, and custom UI 'hat'
 

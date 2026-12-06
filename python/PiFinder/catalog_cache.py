@@ -16,6 +16,7 @@ import pickle
 import sys
 from typing import Dict, List, Optional, Tuple
 
+from PiFinder import starnudge
 from PiFinder.composite_object import CompositeObject
 from PiFinder.utils import data_dir, pifinder_db
 
@@ -39,6 +40,9 @@ def _fingerprint() -> Dict:
         "db_size": st.st_size,
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
         "pickle_protocol": pickle.HIGHEST_PROTOCOL,
+        # Catalogs left out of the build (see PiFinder.starnudge); a cache
+        # made with a different set must not be reused.
+        "excluded_catalogs": sorted(starnudge.excluded_catalogs()),
     }
 
 

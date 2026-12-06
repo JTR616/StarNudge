@@ -11,7 +11,7 @@ from typing import Any, Optional, TYPE_CHECKING
 
 import requests
 
-from PiFinder import utils
+from PiFinder import starnudge, utils
 from PiFinder.ui.base import UIModule
 from PiFinder.ui.ui_utils import TextLayouter
 
@@ -25,9 +25,10 @@ sys_utils = utils.get_sys_utils()
 logger = logging.getLogger("UISoftware")
 
 REQUEST_TIMEOUT = 10
-MIGRATION_GATE_URL = (
-    "https://raw.githubusercontent.com/brickbots/PiFinder/release/migration_gate.json"
-)
+# StarNudge: updates and the migration gate are read from the StarNudge
+# repository, not upstream PiFinder, so an upstream release (or its NixOS
+# image migration) can never be offered to, or replace, a StarNudge.
+MIGRATION_GATE_URL = f"{starnudge.UPDATE_RAW_URL}/migration_gate.json"
 UPDATE_MANIFEST_URL = (
     "https://raw.githubusercontent.com/brickbots/PiFinder/"
     "nixos-manifest/update-manifest.json"
@@ -266,7 +267,7 @@ class UISoftware(UIModule):
 
         try:
             res = requests.get(
-                "https://raw.githubusercontent.com/brickbots/PiFinder/release/version.txt",
+                f"{starnudge.UPDATE_RAW_URL}/version.txt",
                 timeout=REQUEST_TIMEOUT,
             )
         except requests.exceptions.RequestException:

@@ -24,6 +24,7 @@ from PiFinder.catalog_base import (
     VirtualIDManager,
 )
 from PiFinder import catalog_cache
+from PiFinder import starnudge
 from PiFinder import timez
 
 logger = logging.getLogger("Catalog")
@@ -949,6 +950,11 @@ class CatalogBuilder:
         """
         obs_db: Database = ObservationsDatabase()
 
+        # Catalogs the build leaves out entirely (StarNudge drops WDS to fit
+        # in 1 GB of RAM). The cache fingerprint includes this set, so a
+        # cache written with a different set is rebuilt, not reused.
+        excluded = starnudge.excluded_catalogs()
+
         cached = catalog_cache.load()
         if cached is not None:
             composite_objects, catalogs_info = cached
@@ -975,10 +981,23 @@ class CatalogBuilder:
             catalog_objects: List[Dict] = [
                 dict(row) for row in db.get_catalog_objects()
             ]
+            if excluded:
+                catalog_objects = [
+                    co for co in catalog_objects if co["catalog_code"] not in excluded
+                ]
             objects = db.get_objects()
             common_names = Names()
             catalogs_info = db.get_catalogs_dict()
-            objects = {row["id"]: dict(row) for row in objects}
+            for code in excluded:
+                catalogs_info.pop(code, None)
+            if excluded:
+                # Only keep the object rows a remaining catalog refers to
+                wanted_ids = {co["object_id"] for co in catalog_objects}
+                objects = {
+                    row["id"]: dict(row) for row in objects if row["id"] in wanted_ids
+                }
+            else:
+                objects = {row["id"]: dict(row) for row in objects}
 
             composite_objects = self._build_composite(
                 catalog_objects, objects, common_names, obs_db, ui_queue

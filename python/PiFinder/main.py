@@ -494,6 +494,10 @@ def main(
         logger.info("   Webserver")
         console.update()
 
+        # The camera frame is created ahead of the web server so the
+        # StarNudge phone page can show it (focus and alignment views).
+        camera_image = manager.NewImage("RGB", (512, 512))  # type: ignore[attr-defined]
+
         server_process = Process(
             name="Webserver",
             target=server.run_server,
@@ -505,13 +509,16 @@ def main(
                 server_logqueue,
                 verbose,
             ),
+            kwargs={
+                "camera_image": camera_image,
+                "camera_command_queue": camera_command_queue,
+            },
         )
         server_process.start()
 
         console.write("   Camera")
         logger.info("   Camera")
         console.update()
-        camera_image = manager.NewImage("RGB", (512, 512))  # type: ignore[attr-defined]
         image_process = Process(
             name="Camera",
             target=camera.get_images,
@@ -803,6 +810,11 @@ def main(
                     ui_command = None
                 if ui_command == "set_brightness":
                     set_brightness(screen_brightness, cfg)
+                elif ui_command == "activity":
+                    # The StarNudge phone page is in use: count that as
+                    # activity so power-save does not slow the camera and
+                    # solver down under someone who is actively observing.
+                    power_manager.register_activity()
                 elif ui_command == "push_object":
                     menu_manager.jump_to_label("recent")
                 elif ui_command == "reload_config":
@@ -1190,15 +1202,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "-g",
         "--gps",
-        help="Specify which GPS to use: pi, fake",
+        help="Specify which GPS to use: pi, fake, none",
         default="pi",
         required=False,
     )
     parser.add_argument(
         "-k",
         "--keyboard",
-        help="Specify which keyboard to use: pi, local or server",
-        default="pi",
+        help="Specify which keyboard to use: pi, local, server or none "
+        "(default: the keyboard_type config option, else pi)",
+        default=None,
         required=False,
     )
     parser.add_argument(
@@ -1266,7 +1279,9 @@ if __name__ == "__main__":
         display_hardware = "pg_128"
         imu = importlib.import_module("PiFinder.imu_fake")
         integrator = importlib.import_module("PiFinder.integrator")
-        gps_monitor = importlib.import_module("PiFinder.gps_fake")
+        gps_monitor = importlib.import_module(
+            "PiFinder.gps_none" if args.gps == "none" else "PiFinder.gps_fake"
+        )
         # -fh alone emulates rev3 hardware (no battery indicator, keeps
         # docs screenshots consistent); add -fb to emulate the rev4 BQ25895
         # and run the fake battery monitor. has_buzzer is set for
@@ -1314,6 +1329,9 @@ if __name__ == "__main__":
         gps_type = cfg.get_option("gps_type")
         if args.gps == "fake":
             gps_monitor = importlib.import_module("PiFinder.gps_fake")
+        elif args.gps == "none" or gps_type == "none":
+            # StarNudge: no GPS receiver; the web interface supplies both
+            gps_monitor = importlib.import_module("PiFinder.gps_none")
         elif gps_type == "ublox":
             gps_monitor = importlib.import_module("PiFinder.gps_ubx")
         else:
@@ -1337,6 +1355,16 @@ if __name__ == "__main__":
     else:
         rlogger.warn("not using camera")
         from PiFinder import camera_none as camera  # type: ignore[no-redef]
+
+    if args.keyboard is None:
+        # StarNudge has no keypad: keyboard_type "none" in the config skips
+        # the GPIO matrix scanner. The web remote still works, it feeds the
+        # keyboard queue directly.
+        args.keyboard = (
+            "pi"
+            if args.fakehardware
+            else str(config.Config().get_option("keyboard_type", "pi"))
+        )
 
     if args.keyboard.lower() == "pi":
         from PiFinder import keyboard_pi as keyboard

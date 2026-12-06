@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>{{ product }}</title>
+<style>
+  :root {
+    --bg: #000;
+    --panel: #140303;
+    --line: #3a0a0a;
+    --dim: #7a1c1c;
+    --text: #e03a2f;
+    --bright: #ff5a4d;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; font-size: 17px; }
+  body { display: flex; flex-direction: column; }
+  header { padding: 10px 14px 8px; border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  header .brand { font-weight: 700; letter-spacing: .04em; color: var(--bright); margin-right: auto; }
+  .chip { border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; font-size: 13px;
+    color: var(--dim); background: none; }
+  .chip.ok { color: var(--text); border-color: var(--dim); }
+  .chip.warn { color: var(--bright); border-color: var(--bright); }
+  main { flex: 1; overflow-y: auto; padding: 14px; -webkit-overflow-scrolling: touch; }
+  section { display: none; }
+  section.on { display: block; }
+  nav { display: flex; border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
+  nav button { flex: 1; background: none; border: 0; color: var(--dim); font-size: 16px;
+    padding: 14px 0 12px; font-weight: 600; }
+  nav button.on { color: var(--bright); box-shadow: inset 0 2px 0 var(--bright); }
+  input, select, button.btn { font: inherit; color: var(--text); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; width: 100%; }
+  input:focus, select:focus { outline: none; border-color: var(--bright); }
+  input::placeholder { color: var(--dim); }
+  button.btn { font-weight: 600; text-align: center; }
+  button.btn.primary { border-color: var(--bright); color: var(--bright); }
+  button.btn:active { background: var(--line); }
+  .row { display: flex; gap: 8px; }
+  .filters { display: flex; gap: 6px; overflow-x: auto; padding: 12px 0 6px; }
+  .filters button { flex: none; }
+  .filters button.on { color: var(--bright); border-color: var(--bright); }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .1em; color: var(--dim);
+    margin: 20px 0 8px; font-weight: 600; }
+  h2:first-child { margin-top: 0; }
+  ul.list { list-style: none; margin: 0; padding: 0; }
+  ul.list li { border-bottom: 1px solid var(--line); padding: 12px 2px; display: flex;
+    align-items: center; gap: 10px; }
+  ul.list li .t { flex: 1; min-width: 0; }
+  ul.list li .t b { color: var(--bright); font-size: 18px; }
+  ul.list li .t span { display: block; font-size: 13px; color: var(--dim); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; }
+  ul.list li .alt { font-size: 14px; white-space: nowrap; text-align: right; }
+  ul.list li.down { opacity: .5; }
+  .note { color: var(--dim); font-size: 14px; line-height: 1.45; margin: 8px 0; }
+  .note.warn { color: var(--bright); }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+
+  /* Go */
+  #go-title { font-size: 28px; font-weight: 700; color: var(--bright); line-height: 1.1; }
+  #go-sub { font-size: 14px; color: var(--dim); margin-top: 4px; }
+  .moves { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 14px 0; }
+  .move { background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    padding: 14px 8px; text-align: center; }
+  .move .arrow { font-size: 64px; line-height: 1; color: var(--bright); height: 68px; }
+  .move .deg { font-size: 34px; font-weight: 700; color: var(--bright); font-variant-numeric: tabular-nums; }
+  .move .word { font-size: 13px; text-transform: uppercase; letter-spacing: .1em; color: var(--dim); }
+  .move.done .arrow, .move.done .deg { color: var(--dim); }
+  #bull { display: block; margin: 0 auto; width: 100%; max-width: 340px; height: auto; }
+  #go-status { text-align: center; font-size: 14px; color: var(--dim); min-height: 20px; margin: 8px 0 14px; }
+  #ontarget { display: none; text-align: center; font-size: 26px; font-weight: 800; color: var(--bright);
+    border: 2px solid var(--bright); border-radius: 14px; padding: 14px; margin: 14px 0; }
+
+  /* Setup */
+  .cam { position: relative; width: 100%; max-width: 512px; margin: 0 auto; aspect-ratio: 1; background: #000;
+    border: 1px solid var(--line); border-radius: 10px; overflow: hidden; touch-action: manipulation; }
+  .cam img { width: 100%; height: 100%; display: block; filter: sepia(1) saturate(6) hue-rotate(-40deg) brightness(.85); }
+  .cam.day img { filter: none; }
+  .cam .mark { position: absolute; width: 34px; height: 34px; margin: -17px 0 0 -17px; border: 2px solid #ff5a4d;
+    border-radius: 50%; pointer-events: none; display: none; }
+  .cam .mark::before, .cam .mark::after { content: ""; position: absolute; background: #ff5a4d; }
+  .cam .mark::before { left: 50%; top: -8px; bottom: -8px; width: 2px; margin-left: -1px; }
+  .cam .mark::after { top: 50%; left: -8px; right: -8px; height: 2px; margin-top: -1px; }
+  .cam .mark.new { border-color: #fff; border-style: dashed; }
+  .cam .mark.new::before, .cam .mark.new::after { background: #fff; }
+  #hfd { font-size: 56px; font-weight: 800; color: var(--bright); text-align: center; font-variant-numeric: tabular-nums; }
+  #hfd-word { text-align: center; }
+  label { display: block; font-size: 13px; color: var(--dim); margin: 10px 0 4px; }
+  a { color: var(--text); }
+  .links a { display: block; padding: 10px 0; border-bottom: 1px solid var(--line); text-decoration: none; }
+  .toggle { display: flex; align-items: center; gap: 10px; margin: 10px 0; font-size: 15px; }
+  .toggle input { -webkit-appearance: none; appearance: none; width: 26px; height: 26px; flex: none; padding: 0;
+    border: 2px solid var(--dim); border-radius: 6px; background: var(--bg); }
+  .toggle input:checked { background: var(--text); border-color: var(--text); }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">{{ product }}</span>
+  <button class="chip" id="chip-time">Time</button>
+  <button class="chip" id="chip-site">Site</button>
+  <button class="chip" id="chip-sky">Sky</button>
+</header>
+
+<main>
+  <!-- FIND -->
+  <section id="tab-find" class="on">
+    <input id="q" type="search" placeholder="Search: M31, Orion Nebula, Jupiter…" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <div class="filters" id="filters">
+      <button class="chip on" data-g="all">Tonight's best</button>
+      <button class="chip" data-g="planets">Planets</button>
+      <button class="chip" data-g="galaxies">Galaxies</button>
+      <button class="chip" data-g="clusters">Clusters</button>
+      <button class="chip" data-g="nebulae">Nebulae</button>
+      <button class="chip" data-g="stars">Stars</button>
+    </div>
+    <p class="note" id="find-note"></p>
+    <ul class="list" id="results"></ul>
+  </section>
+
+  <!-- GO -->
+  <section id="tab-go">
+    <div id="go-none">
+      <p class="note">No target yet. Pick something on the Find tab and the arrows will show here.</p>
+      <button class="btn primary" data-tab="find">Find a target</button>
+    </div>
+    <div id="go-some" style="display:none">
+      <div id="go-title"></div>
+      <div id="go-sub"></div>
+      <div id="ontarget">ON TARGET<div style="font-size:14px;font-weight:500;margin-top:4px">Look in the eyepiece</div></div>
+      <div class="moves">
+        <div class="move" id="mv-az"><div class="arrow">&nbsp;</div><div class="deg">--</div><div class="word">turn</div></div>
+        <div class="move" id="mv-alt"><div class="arrow">&nbsp;</div><div class="deg">--</div><div class="word">tilt</div></div>
+      </div>
+      <canvas id="bull" width="680" height="680"></canvas>
+      <div id="go-status"></div>
+      <div class="row">
+        <button class="btn" data-tab="find">Change target</button>
+        <button class="btn" id="clear">Clear</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- SETUP -->
+  <section id="tab-setup">
+    <h2>Time and site</h2>
+    <div class="panel">
+      <div id="time-line" class="note"></div>
+      <label for="site">Observing site</label>
+      <select id="site"></select>
+      <div id="site-form" style="display:none">
+        <label for="s-name">Name</label><input id="s-name" placeholder="Backyard">
+        <div class="row">
+          <div style="flex:1"><label for="s-lat">Latitude</label><input id="s-lat" inputmode="decimal" placeholder="38.9"></div>
+          <div style="flex:1"><label for="s-lon">Longitude</label><input id="s-lon" inputmode="decimal" placeholder="-94.7"></div>
+        </div>
+        <label for="s-alt">Altitude in meters (optional)</label><input id="s-alt" inputmode="decimal" placeholder="300">
+        <p class="note">West longitudes are negative. In your phone's maps app, press and hold your location to see both numbers.</p>
+        <button class="btn primary" id="s-save" style="margin-top:6px">Save site</button>
+      </div>
+      <p class="note warn" id="site-err"></p>
+    </div>
+
+    <h2>Focus</h2>
+    <div class="panel">
+      <p class="note">Aim at stars. Turn the lens a little at a time and wait for the number to settle. Lower is sharper: stop where it is smallest.</p>
+      <div id="hfd">--</div>
+      <div id="hfd-word" class="note">Open this section to start</div>
+      <button class="btn" id="focus-toggle">Start focus view</button>
+      <div class="cam" id="focus-cam" style="display:none;margin-top:12px"><img id="focus-img" alt=""></div>
+    </div>
+
+    <h2>Align with your telescope</h2>
+    <div class="panel">
+      <p class="note">Centre something in your telescope's eyepiece, then tap that same thing in the picture below. By day use a distant treetop or tower; at night use a bright star.</p>
+      <button class="btn" id="align-toggle">Start align view</button>
+      <div id="align-ui" style="display:none">
+        <div class="toggle"><input type="checkbox" id="day"><span>Daylight picture (turn off at night)</span></div>
+        <div class="cam" id="align-cam">
+          <img id="align-img" alt="">
+          <div class="mark" id="mark-old"></div>
+          <div class="mark new" id="mark-new"></div>
+        </div>
+        <p class="note" id="align-note">Solid circle: current alignment. Tap the picture to choose a new point.</p>
+        <button class="btn primary" id="align-save" style="display:none">Save alignment here</button>
+      </div>
+    </div>
+
+    <h2>Power</h2>
+    <div class="panel">
+      <p class="note" id="power-note">Always shut down here before unplugging. Pulling the plug while it is running can corrupt the memory card.</p>
+      <div class="row">
+        <button class="btn primary" id="shutdown">Shut down</button>
+        <button class="btn" id="restart">Restart</button>
+      </div>
+    </div>
+
+    <h2>More</h2>
+    <div class="panel links">
+      <a href="/remote">PiFinder remote (all original menus)</a>
+      <a href="/?classic=1">Status page</a>
+      <a href="/network">Wi-Fi setup</a>
+      <a href="/locations">Edit saved sites</a>
+      <a href="/tools">Tools and backup</a>
+      <a href="/logs">Logs</a>
+    </div>
+    <p class="note">{{ product }} is built on <a href="https://github.com/brickbots/PiFinder">PiFinder</a>, open-source software by the PiFinder project and its contributors, licensed GPL-3.0.</p>
+  </section>
+</main>
+
+<nav>
+  <button data-tab="find" class="on">Find</button>
+  <button data-tab="go">Go</button>
+  <button data-tab="setup">Setup</button>
+</nav>
+
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var tab = "find", state = null, group = "all", searchTimer = null, pollTimer = null;
+  var focusOn = false, alignOn = false, camTimer = null, dayPing = 0, pending = null;
+
+  function api(path, body) {
+    var opts = body === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+    };
+    return fetch(path, opts).then(function (r) {
+      return r.json().then(function (j) {
+        if (!r.ok) { throw new Error(j.error || "Request failed"); }
+        return j;
+      });
+    });
+  }
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
+    });
+  }
+
+  /* ---------- tabs ---------- */
+  function show(name) {
+    tab = name;
+    ["find", "go", "setup"].forEach(function (t) {
+      $("tab-" + t).classList.toggle("on", t === name);
+    });
+    document.querySelectorAll("nav button").forEach(function (b) {
+      b.classList.toggle("on", b.dataset.tab === name);
+    });
+    if (name !== "setup") { stopFocus(); stopAlign(); }
+    if (name === "setup") { loadSites(); }
+    if (name === "find" && !$("q").value) { loadTonight(); }
+    schedulePoll(0);
+  }
+  document.addEventListener("click", function (e) {
+    var b = e.target.closest("[data-tab]");
+    if (b) { show(b.dataset.tab); }
+  });
+  $("chip-time").onclick = $("chip-site").onclick = function () { show("setup"); };
+  $("chip-sky").onclick = function () { show("go"); };
+
+  /* ---------- time ---------- */
+  function sendTime() { api("/sn/time", { epoch_ms: Date.now() }).catch(function () {}); }
+
+  /* ---------- state poll ---------- */
+  function schedulePoll(ms) {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, ms);
+  }
+  function poll() {
+    var active = !document.hidden;
+    api("/sn/state" + (active ? "?active=1" : "")).then(function (s) {
+      state = s; render();
+    }).catch(function () {
+      $("chip-sky").textContent = "No connection"; $("chip-sky").className = "chip warn";
+    }).then(function () {
+      schedulePoll(document.hidden ? 5000 : (tab === "go" ? 400 : 1500));
+    });
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) { sendTime(); schedulePoll(0); }
+  });
+
+  function render() {
+    var s = state;
+    $("chip-time").textContent = s.time.set ? "Time ✓" : "Time ?";
+    $("chip-time").className = "chip " + (s.time.set ? "ok" : "warn");
+    $("chip-site").textContent = s.site.set ? (s.site.name || "Site ✓") : "Set site";
+    $("chip-site").className = "chip " + (s.site.set ? "ok" : "warn");
+    var sky = $("chip-sky");
+    if (s.solve.solved) {
+      sky.textContent = (s.solve.const || "Sky") + " ✓"; sky.className = "chip ok";
+    } else if (s.solve.ra !== null) {
+      sky.textContent = "Moving…"; sky.className = "chip";
+    } else {
+      sky.textContent = "No stars yet"; sky.className = "chip";
+    }
+    if (s.time.set) {
+      $("time-line").textContent = "Time comes from this phone automatically.";
+    } else {
+      $("time-line").textContent = "Waiting for the time from this phone…";
+    }
+    renderGo();
+    renderMarks();
+  }
+
+  /* ---------- find ---------- */
+  function rowHtml(o) {
+    var bits = [];
+    if (o.name) { bits.push(esc(o.name)); }
+    var meta = [o.type, o.const, o.mag !== null && o.mag !== undefined ? "mag " + o.mag : ""].filter(Boolean).join(" · ");
+    if (meta) { bits.push(esc(meta)); }
+    var alt = "";
+    if (o.alt !== null && o.alt !== undefined) {
+      alt = o.alt < 0 ? "below<br>horizon" : Math.round(o.alt) + "° up";
+    }
+    var down = (o.alt !== null && o.alt !== undefined && o.alt < 0) ? " class=\"down\"" : "";
+    return "<li data-key=\"" + esc(o.key) + "\"" + down + "><div class=\"t\"><b>" + esc(o.title) +
+      "</b><span>" + bits.join(" — ") + "</span></div><div class=\"alt\">" + alt + "</div></li>";
+  }
+  function fill(objects, emptyText) {
+    $("results").innerHTML = objects.map(rowHtml).join("");
+    $("find-note").textContent = objects.length ? "" : emptyText;
+  }
+  function loadTonight() {
+    api("/sn/tonight?group=" + group).then(function (r) {
+      if ($("q").value) { return; }
+      if (!r.ready) {
+        fill([], "Set your observing site on the Setup tab to see what is up tonight. Search works without it.");
+      } else {
+        fill(r.objects, "Nothing in this group is high enough right now.");
+        if (r.sun_up) {
+          $("find-note").textContent = "The Sun is up. Objects near it are hidden. Never point a telescope near the Sun.";
+        }
+      }
+    }).catch(function () {});
+  }
+  $("filters").addEventListener("click", function (e) {
+    var b = e.target.closest("button"); if (!b) { return; }
+    group = b.dataset.g; $("q").value = "";
+    document.querySelectorAll("#filters button").forEach(function (x) { x.classList.toggle("on", x === b); });
+    loadTonight();
+  });
+  $("q").addEventListener("input", function () {
+    clearTimeout(searchTimer);
+    var text = $("q").value.trim();
+    if (!text) { loadTonight(); return; }
+    searchTimer = setTimeout(function () {
+      api("/sn/search?q=" + encodeURIComponent(text)).then(function (r) {
+        if ($("q").value.trim() === text) { fill(r.objects, "Nothing found for that."); }
+      }).catch(function () {});
+    }, 250);
+  });
+  $("results").addEventListener("click", function (e) {
+    var li = e.target.closest("li"); if (!li) { return; }
+    api("/sn/target", { key: li.dataset.key }).then(function () {
+      $("q").blur(); show("go");
+    }).catch(function (err) { $("find-note").textContent = err.message; });
+  });
+
+  /* ---------- go ---------- */
+  $("clear").onclick = function () { api("/sn/target/clear", {}).then(function () { schedulePoll(0); }); };
+
+  function fmtDeg(v) {
+    var a = Math.abs(v);
+    return (a >= 10 ? a.toFixed(0) : a.toFixed(1)) + "°";
+  }
+  function setMove(id, value, posArrow, negArrow, posWord, negWord) {
+    var el = $(id);
+    var arrow = el.querySelector(".arrow"), deg = el.querySelector(".deg"), word = el.querySelector(".word");
+    if (value === null || value === undefined) {
+      arrow.innerHTML = "&nbsp;"; deg.textContent = "--"; el.classList.remove("done"); return;
+    }
+    var done = Math.abs(value) < 0.1;
+    el.classList.toggle("done", done);
+    arrow.textContent = done ? "✓" : (value > 0 ? posArrow : negArrow);
+    deg.textContent = fmtDeg(value);
+    word.textContent = done ? "good" : (value > 0 ? posWord : negWord);
+  }
+  function renderGo() {
+    var t = state.target;
+    $("go-none").style.display = t ? "none" : "block";
+    $("go-some").style.display = t ? "block" : "none";
+    if (!t) { return; }
+    $("go-title").textContent = t.title;
+    var sub = [t.name, t.type, t.const, t.mag !== null && t.mag !== undefined ? "mag " + t.mag : ""].filter(Boolean).join(" · ");
+    $("go-sub").textContent = sub;
+    setMove("mv-az", t.d_az, "→", "←", "turn right", "turn left");
+    setMove("mv-alt", t.d_alt, "↑", "↓", "tilt up", "tilt down");
+    $("ontarget").style.display = t.on_target ? "block" : "none";
+    var msg;
+    if (!state.time.set || !state.site.set) {
+      msg = "Set the time and site on the Setup tab to get directions.";
+    } else if (t.alt !== null && t.alt < 0) {
+      msg = t.title + " is below the horizon right now.";
+    } else if (state.solve.ra === null) {
+      msg = "Looking for stars… point at open sky and hold still.";
+    } else if (!state.solve.solved) {
+      msg = "Following your movement. Pause for a moment to lock on.";
+    } else {
+      msg = "Locked on" + (state.solve.stars ? " · " + state.solve.stars + " stars" : "") +
+        (t.alt !== null ? " · target " + Math.round(t.alt) + "° up" : "");
+    }
+    $("go-status").textContent = msg;
+    drawBull(t);
+  }
+  function drawBull(t) {
+    var c = $("bull"), g = c.getContext("2d"), w = c.width, mid = w / 2;
+    g.clearRect(0, 0, w, w);
+    var have = t.d_az !== null && t.d_az !== undefined && t.d_alt !== null;
+    var altRad = ((t.alt === null ? 0 : t.alt) * Math.PI) / 180;
+    var dx = have ? t.d_az * Math.cos(altRad) : 0, dy = have ? t.d_alt : 0;
+    var dist = Math.sqrt(dx * dx + dy * dy);
+    var scales = [0.5, 2, 10, 45, 180], full = 180;
+    for (var i = 0; i < scales.length; i++) { if (dist <= scales[i]) { full = scales[i]; break; } }
+    var r = mid - 30;
+    g.lineWidth = 3; g.strokeStyle = "#3a0a0a"; g.fillStyle = "#7a1c1c"; g.font = "24px sans-serif"; g.textAlign = "center";
+    [1, 0.5].forEach(function (f) {
+      g.beginPath(); g.arc(mid, mid, r * f, 0, Math.PI * 2); g.stroke();
+    });
+    g.fillText(full + "°", mid, mid - r - 6);
+    g.beginPath(); g.moveTo(mid - 16, mid); g.lineTo(mid + 16, mid); g.moveTo(mid, mid - 16); g.lineTo(mid, mid + 16);
+    g.strokeStyle = "#7a1c1c"; g.stroke();
+    if (!have) { return; }
+    var px = mid + (dx / full) * r, py = mid - (dy / full) * r;
+    g.beginPath(); g.moveTo(mid, mid); g.lineTo(px, py); g.strokeStyle = "#7a1c1c"; g.stroke();
+    g.beginPath(); g.arc(px, py, 16, 0, Math.PI * 2); g.fillStyle = "#ff5a4d"; g.fill();
+  }
+
+  /* ---------- sites ---------- */
+  function loadSites() {
+    api("/sn/sites").then(function (r) {
+      var html = r.sites.map(function (s) {
+        return "<option value=\"" + s.index + "\"" + (s.is_default ? " selected" : "") + ">" + esc(s.name) + "</option>";
+      }).join("");
+      if (!r.sites.length) { html = "<option value=\"\" selected disabled>No saved sites yet</option>"; }
+      html += "<option value=\"new\">Add a new site…</option>";
+      $("site").innerHTML = html;
+      $("site-form").style.display = r.sites.length ? "none" : "block";
+    }).catch(function () {});
+  }
+  $("site").onchange = function () {
+    $("site-err").textContent = "";
+    if ($("site").value === "new") { $("site-form").style.display = "block"; return; }
+    $("site-form").style.display = "none";
+    api("/sn/site", { index: parseInt($("site").value, 10) }).then(function () { schedulePoll(300); })
+      .catch(function (err) { $("site-err").textContent = err.message; });
+  };
+  $("s-save").onclick = function () {
+    $("site-err").textContent = "";
+    var lat = parseFloat($("s-lat").value), lon = parseFloat($("s-lon").value);
+    if (isNaN(lat) || isNaN(lon)) { $("site-err").textContent = "Enter latitude and longitude as numbers, like 38.9 and -94.7."; return; }
+    api("/sn/site", { name: $("s-name").value, lat: lat, lon: lon, alt: parseFloat($("s-alt").value) || 0 })
+      .then(function () { loadSites(); schedulePoll(300); })
+      .catch(function (err) { $("site-err").textContent = err.message; });
+  };
+
+  /* ---------- camera views ---------- */
+  function camLoop() {
+    clearTimeout(camTimer);
+    if (!focusOn && !alignOn) { return; }
+    var img = focusOn ? $("focus-img") : $("align-img");
+    var next = new Image();
+    next.onload = function () { img.src = next.src; camTimer = setTimeout(camLoop, 700); };
+    next.onerror = function () { camTimer = setTimeout(camLoop, 2000); };
+    next.src = "/sn/camera.jpg?t=" + Date.now();
+    if (focusOn) {
+      api("/sn/focus").then(function (f) {
+        if (!focusOn) { return; }
+        if (!f.available) { $("hfd").textContent = "--"; $("hfd-word").textContent = "No camera picture yet"; }
+        else if (f.hfd === null) {
+          $("hfd").textContent = "?.?";
+          $("hfd-word").textContent = f.too_defocused ? "Very out of focus: keep turning the lens" : "No star to measure in this frame";
+        } else {
+          $("hfd").textContent = f.hfd.toFixed(1);
+          $("hfd-word").textContent = "from " + f.stars + " star" + (f.stars === 1 ? "" : "s") + " · lower is sharper";
+        }
+      }).catch(function () {});
+    }
+    if (alignOn && $("day").checked && Date.now() - dayPing > 30000) {
+      dayPing = Date.now();
+      api("/sn/camera/mode", { mode: "day" }).catch(function () {});
+    }
+  }
+  function stopFocus() {
+    if (!focusOn) { return; }
+    focusOn = false; $("focus-cam").style.display = "none"; $("focus-toggle").textContent = "Start focus view";
+    $("hfd").textContent = "--"; $("hfd-word").textContent = "Open this section to start";
+  }
+  function stopAlign() {
+    if (!alignOn) { return; }
+    alignOn = false; $("align-ui").style.display = "none"; $("align-toggle").textContent = "Start align view";
+    if ($("day").checked) { $("day").checked = false; setDay(false); }
+    pending = null; renderMarks();
+  }
+  $("focus-toggle").onclick = function () {
+    if (focusOn) { stopFocus(); return; }
+    stopAlign(); focusOn = true; $("focus-cam").style.display = "block";
+    $("focus-toggle").textContent = "Stop focus view"; camLoop();
+  };
+  $("align-toggle").onclick = function () {
+    if (alignOn) { stopAlign(); return; }
+    stopFocus(); alignOn = true; $("align-ui").style.display = "block";
+    $("align-toggle").textContent = "Stop align view"; camLoop();
+  };
+  function setDay(on) {
+    $("align-cam").classList.toggle("day", on);
+    dayPing = on ? Date.now() : 0;
+    api("/sn/camera/mode", { mode: on ? "day" : "night" }).catch(function (err) {
+      $("align-note").textContent = err.message;
+    });
+  }
+  $("day").onchange = function () { setDay($("day").checked); };
+
+  function place(mark, x, y) {
+    if (x === null || x === undefined) { mark.style.display = "none"; return; }
+    mark.style.display = "block";
+    mark.style.left = (x / 512 * 100) + "%"; mark.style.top = (y / 512 * 100) + "%";
+  }
+  function renderMarks() {
+    if (!state) { return; }
+    place($("mark-old"), state.align.x, state.align.y);
+    place($("mark-new"), pending ? pending.x : null, pending ? pending.y : null);
+    $("align-save").style.display = pending ? "block" : "none";
+  }
+  $("align-cam").addEventListener("click", function (e) {
+    var box = $("align-cam").getBoundingClientRect();
+    pending = {
+      x: Math.max(0, Math.min(512, (e.clientX - box.left) / box.width * 512)),
+      y: Math.max(0, Math.min(512, (e.clientY - box.top) / box.height * 512))
+    };
+    $("align-note").textContent = "Dashed circle: new point. Tap again to adjust, then save.";
+    renderMarks();
+  });
+  $("align-save").onclick = function () {
+    if (!pending) { return; }
+    api("/sn/align", { x: pending.x, y: pending.y, snap: !$("day").checked }).then(function () {
+      pending = null; $("align-note").textContent = "Saved. The solid circle is the new alignment.";
+      schedulePoll(0);
+    }).catch(function (err) { $("align-note").textContent = err.message; });
+  };
+  window.addEventListener("pagehide", function () {
+    if ($("day").checked && navigator.sendBeacon) {
+      navigator.sendBeacon("/sn/camera/mode", new Blob([JSON.stringify({ mode: "night" })], { type: "application/json" }));
+    }
+  });
+
+  /* ---------- power ---------- */
+  function power(action, question, done) {
+    if (!window.confirm(question)) { return; }
+    api("/sn/power", { action: action }).then(function () {
+      $("power-note").textContent = done; $("power-note").className = "note warn";
+    }).catch(function (err) { $("power-note").textContent = err.message; });
+  }
+  $("shutdown").onclick = function () {
+    power("shutdown", "Shut down now?", "Shutting down. Wait about 30 seconds, until the green light stops blinking, then unplug.");
+  };
+  $("restart").onclick = function () {
+    power("restart", "Restart now?", "Restarting. Give it about 3 minutes, then reload this page.");
+  };
+
+  /* ---------- start ---------- */
+  sendTime();
+  setInterval(sendTime, 600000);
+  setInterval(function () { if (tab === "find" && !$("q").value && !document.hidden) { loadTonight(); } }, 60000);
+  poll();
+  setTimeout(loadTonight, 600);
+})();
+</script>
+</body>
+</html>

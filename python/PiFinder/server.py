@@ -278,7 +278,13 @@ class Server:
         gps_queue=None,
         shared_state=None,
         is_debug=False,
+        camera_image=None,
+        camera_command_queue=None,
     ):
+        # Optional handles used by the StarNudge phone page (focus and
+        # alignment views); None when the server runs standalone or in tests.
+        self.camera_image = camera_image
+        self.camera_command_queue = camera_command_queue
         self.version_txt = f"{utils.pifinder_dir}/version.txt"
         self.keyboard_queue = keyboard_queue or multiprocessing.Queue()
         self.ui_queue = ui_queue or multiprocessing.Queue()
@@ -383,6 +389,12 @@ class Server:
 
         @app.route("/")
         def home():
+            # StarNudge: the phone page is the front door. The original
+            # status page stays reachable at /?classic=1.
+            if "classic" not in request.args and config.Config().get_option(
+                "starnudge_home", False
+            ):
+                return redirect("/go")
             # logger.debug("/ called")
             # Get version info
             software_version = "Unknown"
@@ -1449,6 +1461,13 @@ class Server:
         except Exception:
             logger.exception("Failed to register API extension routes")
 
+        try:
+            from PiFinder.starnudge_web import register_starnudge_routes
+
+            register_starnudge_routes(app, self)
+        except Exception:
+            logger.exception("Failed to register StarNudge routes")
+
         @auth_required
         def gps_lock(lat: float = 50, lon: float = 3, altitude: float = 10):
             msg = (
@@ -1509,10 +1528,25 @@ class Server:
 
 
 def run_server(
-    keyboard_queue, ui_queue, gps_queue, shared_state, log_queue, verbose=False
+    keyboard_queue,
+    ui_queue,
+    gps_queue,
+    shared_state,
+    log_queue,
+    verbose=False,
+    camera_image=None,
+    camera_command_queue=None,
 ):
     MultiprocLogging.configurer(log_queue)
-    server = Server(keyboard_queue, ui_queue, gps_queue, shared_state, verbose)
+    server = Server(
+        keyboard_queue,
+        ui_queue,
+        gps_queue,
+        shared_state,
+        verbose,
+        camera_image=camera_image,
+        camera_command_queue=camera_command_queue,
+    )
     server.run()
 
 

@@ -1,0 +1,464 @@
+"""Tests for the StarNudge phone interface (PiFinder.starnudge_web).
+
+StarNudge has no screen, keypad or GPS; the phone page is how it gets the
+time, an observing site, a target, focus and alignment. These tests pin the
+pieces that decide what the user is told to do: which object a search
+finds, what is offered "tonight" (never anything near the Sun), and that
+the time / site / alignment the phone sends reach the rest of PiFinder in
+the form it expects.
+"""
+
+import datetime
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from PiFinder import catalog_cache, config
+from PiFinder import server as server_module
+from PiFinder import starnudge, starnudge_web
+from PiFinder.starnudge_web import (
+    ObjectFinder,
+    _is_common_name,
+    angular_separation,
+    parse_designation,
+)
+
+
+class RecordingQueue:
+    def __init__(self):
+        self.messages = []
+
+    def put(self, message):
+        self.messages.append(message)
+
+
+class FakeLocation:
+    def __init__(self, lock=True):
+        self.lat = 38.9
+        self.lon = -94.7
+        self.altitude = 300.0
+        self.lock = lock
+
+
+class FakeState:
+    """Just enough of SharedStateObj for the phone page."""
+
+    def __init__(self):
+        self.now = None
+        self.where = None
+        self.pixel = (256.0, 256.0)
+
+    def datetime(self):
+        return self.now
+
+    def location(self):
+        return self.where
+
+    def solution(self):
+        return None
+
+    def solve_state(self):
+        return False
+
+    def target_pixel(self):
+        return self.pixel
+
+    def set_target_pixel(self, pixel):
+        self.pixel = pixel
+
+
+class FakeCamera:
+    def __init__(self, image):
+        self.image = image
+
+    def copy(self):
+        return self.image.copy()
+
+
+NIGHT = datetime.datetime(2026, 12, 7, 3, 0, tzinfo=datetime.timezone.utc)  # 9 pm CST
+NOON = datetime.datetime(2026, 12, 6, 18, 0, tzinfo=datetime.timezone.utc)  # noon CST
+
+
+@pytest.fixture
+def sn(monkeypatch, tmp_path):
+    """A test client plus the queues and fake state behind it."""
+    monkeypatch.setattr(config.utils, "data_dir", tmp_path)
+    state = FakeState()
+    gps_queue, ui_queue, camera_queue = (RecordingQueue() for _ in range(3))
+    server = server_module.Server(
+        gps_queue=gps_queue,
+        ui_queue=ui_queue,
+        shared_state=state,
+        camera_command_queue=camera_queue,
+    )
+    server.app.testing = True
+
+    class Kit:
+        pass
+
+    kit = Kit()
+    kit.client = server.app.test_client()
+    kit.server = server
+    kit.web = server.starnudge
+    kit.state = state
+    kit.gps = gps_queue
+    kit.ui = ui_queue
+    kit.camera = camera_queue
+    return kit
+
+
+def located(kit, when=NIGHT):
+    kit.state.now = when
+    kit.state.where = FakeLocation()
+
+
+# --------------------------------------------------------------------------- #
+# Pure helpers
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("m31", ("M", 31)),
+        ("M 31", ("M", 31)),
+        ("messier 13", ("M", 13)),
+        ("NGC 7000", ("NGC", 7000)),
+        ("ngc7000", ("NGC", 7000)),
+        ("c 14", ("C", 14)),
+        ("caldwell 14", ("C", 14)),
+        ("sh2-155", ("Sh2", 155)),
+        ("IC434", ("IC", 434)),
+        ("orion nebula", None),
+        ("vega", None),
+        ("", None),
+    ],
+)
+def test_parse_designation(text, expected):
+    assert parse_designation(text) == expected
+
+
+@pytest.mark.unit
+def test_common_names_exclude_other_listings():
+    assert _is_common_name("Andromeda Galaxy")
+    assert _is_common_name("47 Tucanae")
+    assert not _is_common_name("NGC 224")
+    assert not _is_common_name("M31")
+    assert not _is_common_name("H VIII 22")
+    assert not _is_common_name("WDS J00568+3830")
+
+
+@pytest.mark.unit
+def test_angular_separation():
+    assert angular_separation(10, 20, 10, 20) == pytest.approx(0)
+    assert angular_separation(0, 0, 90, 0) == pytest.approx(90)
+    assert angular_separation(0, 89, 180, 89) == pytest.approx(2)
+
+
+# --------------------------------------------------------------------------- #
+# Object search (real objects database)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture(scope="module")
+def finder():
+    return ObjectFinder(excluded={"WDS"})
+
+
+@pytest.mark.unit
+def test_search_by_designation_finds_exactly_that_object(finder):
+    results = finder.search("m31")
+    assert [r["title"] for r in results] == ["M 31"]
+    assert results[0]["name"] == "Andromeda Galaxy"
+    assert results[0]["type"] == "Galaxy"
+    assert results[0]["ra"] == pytest.approx(10.68, abs=0.05)
+    assert results[0]["dec"] == pytest.approx(41.27, abs=0.05)
+
+
+@pytest.mark.unit
+def test_search_titles_by_the_catalog_typed(finder):
+    # NGC 7000 is also Caldwell 20: show what the user asked for
+    assert finder.search("ngc 7000")[0]["title"] == "NGC 7000"
+    assert finder.search("c 20")[0]["title"] == "C 20"
+    # "c 14" must not also return NGC 14, NGC 140, ... via the name search
+    assert [r["title"] for r in finder.search("c 14")] == ["C 14"]
+
+
+@pytest.mark.unit
+def test_search_by_name(finder):
+    titles = [r["title"] for r in finder.search("orion neb")]
+    assert "M 42" in titles
+    assert finder.search("vega")[0]["title"] == "Vega"
+    assert finder.search("no such thing xyzzy") == []
+
+
+@pytest.mark.unit
+def test_excluded_catalog_is_not_searchable(finder):
+    # WDS 5000 is listed in WDS and nowhere else
+    assert finder.search("wds 5000") == []
+    assert ObjectFinder(excluded=set()).search("wds 5000") != []
+
+
+@pytest.mark.unit
+def test_showpieces_are_messier_caldwell_and_named_stars(finder):
+    catalogs = {r["catalog"] for r in finder.showpieces()}
+    # Titles prefer M, then NGC/IC, so Caldwell objects appear under NGC/IC
+    assert "M" in catalogs and "Str" in catalogs
+    assert len(finder.showpieces()) > 250
+
+
+# --------------------------------------------------------------------------- #
+# Time and site
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.unit
+def test_phone_time_is_forced_onto_the_device(sn):
+    epoch_ms = NIGHT.timestamp() * 1000
+    response = sn.client.post("/sn/time", json={"epoch_ms": epoch_ms})
+    assert response.get_json() == {"set": True}
+    kind, when = sn.gps.messages[-1]
+    assert kind == "time_force"
+    assert when == NIGHT
+
+
+@pytest.mark.unit
+def test_phone_time_is_left_alone_when_already_right(sn):
+    sn.state.now = NIGHT
+    response = sn.client.post("/sn/time", json={"epoch_ms": NIGHT.timestamp() * 1000})
+    assert response.get_json() == {"set": False}
+    assert sn.gps.messages == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("body", [{}, {"epoch_ms": "soon"}, {"epoch_ms": 1000}])
+def test_bad_time_is_rejected_not_stored(sn, body):
+    assert sn.client.post("/sn/time", json=body).status_code == 400
+    assert sn.gps.messages == []
+
+
+@pytest.mark.unit
+def test_adding_a_site_saves_it_and_locks_the_location(sn):
+    response = sn.client.post(
+        "/sn/site", json={"name": "Backyard", "lat": 38.9, "lon": -94.7, "alt": 300}
+    )
+    assert response.status_code == 200
+    # reset first, so a different site can replace an earlier web location
+    assert [kind for kind, _ in sn.gps.messages] == ["reset", "fix"]
+    fix = sn.gps.messages[-1][1]
+    assert (fix["lat"], fix["lon"], fix["altitude"]) == (38.9, -94.7, 300.0)
+    assert fix["lock"] is True and fix["source"] == "WEB"
+
+    sites = sn.client.get("/sn/sites").get_json()["sites"]
+    assert [(s["name"], s["is_default"]) for s in sites] == [("Backyard", True)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("lat, lon", [(95, 0), (0, 200), ("x", 3)])
+def test_impossible_site_is_rejected(sn, lat, lon):
+    response = sn.client.post("/sn/site", json={"name": "Bad", "lat": lat, "lon": lon})
+    assert response.status_code == 400
+    assert sn.gps.messages == []
+    assert sn.client.get("/sn/sites").get_json()["sites"] == []
+
+
+@pytest.mark.unit
+def test_saved_default_site_loads_itself_once_per_boot(sn):
+    sn.client.post("/sn/site", json={"name": "Home", "lat": 38.9, "lon": -94.7})
+    sn.gps.messages.clear()
+    sn.web._default_site_tried = False  # as after a restart
+    sn.web.site_name = None
+
+    sn.client.get("/sn/state")
+    sn.client.get("/sn/state")
+    assert [kind for kind, _ in sn.gps.messages] == ["reset", "fix"]
+    assert sn.web.site_name == "Home"
+
+
+# --------------------------------------------------------------------------- #
+# Targets and the "tonight" list
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.unit
+def test_tonight_needs_time_and_site(sn):
+    assert sn.client.get("/sn/tonight").get_json()["ready"] is False
+
+
+@pytest.mark.unit
+def test_tonight_lists_only_objects_well_above_the_horizon(sn):
+    located(sn)
+    listing = sn.client.get("/sn/tonight").get_json()
+    assert listing["ready"] is True and listing["sun_up"] is False
+    assert listing["objects"], "something is always up at night"
+    assert all(o["alt"] >= 20 for o in listing["objects"])
+    # 9 pm in early December from Kansas: Andromeda is near the zenith
+    assert "M 31" in [o["title"] for o in listing["objects"]]
+    # stars are their own group, not mixed into the default list
+    assert not any(o["type_code"] == "*" for o in listing["objects"])
+    stars = sn.client.get("/sn/tonight?group=stars").get_json()["objects"]
+    assert stars and all(o["type_code"] in ("*", "D*", "***") for o in stars)
+
+
+@pytest.mark.unit
+def test_nothing_near_the_sun_is_ever_offered(sn):
+    located(sn, NOON)
+    listing = sn.client.get("/sn/tonight?group=planets").get_json()
+    assert listing["sun_up"] is True
+    sun = sn.web._sun
+    for obj in listing["objects"]:
+        assert angular_separation(sun["ra"], sun["dec"], obj["ra"], obj["dec"]) >= 30
+
+
+@pytest.mark.unit
+def test_target_near_the_sun_is_refused(sn):
+    located(sn, NOON)
+    sn.web._planets(NOON)
+    sun = sn.web._sun
+    # Any object within the keep-out zone: build one right at the Sun
+    sn.web.finder.get = lambda object_id: {
+        "key": "o:1",
+        "title": "Too close",
+        "ra": sun["ra"],
+        "dec": sun["dec"],
+    }
+    response = sn.client.post("/sn/target", json={"key": "o:1"})
+    assert response.status_code == 400
+    assert "Sun" in response.get_json()["error"]
+    assert sn.web.target is None
+
+
+@pytest.mark.unit
+def test_choosing_and_clearing_a_target(sn):
+    located(sn)
+    m31 = sn.web.finder.search("m31")[0]
+    chosen = sn.client.post("/sn/target", json={"key": m31["key"]}).get_json()
+    assert chosen["target"]["title"] == "M 31"
+
+    target = sn.client.get("/sn/state").get_json()["target"]
+    assert target["title"] == "M 31"
+    assert target["alt"] > 60  # high in the December evening sky
+    # no plate solve yet, so no directions, and certainly not "on target"
+    assert target["d_az"] is None and target["on_target"] is False
+
+    sn.client.post("/sn/target/clear")
+    assert sn.client.get("/sn/state").get_json()["target"] is None
+
+
+@pytest.mark.unit
+def test_unknown_target_is_rejected(sn):
+    assert sn.client.post("/sn/target", json={"key": "o:999999999"}).status_code == 400
+    assert sn.client.post("/sn/target", json={"key": "nonsense"}).status_code == 400
+    assert sn.client.post("/sn/target", json={}).status_code == 400
+
+
+# --------------------------------------------------------------------------- #
+# Camera, alignment, power
+# --------------------------------------------------------------------------- #
+
+
+def star_frame(x, y):
+    """A dark 512x512 frame with one soft star centred on (x, y)."""
+    ys, xs = np.mgrid[0:512, 0:512]
+    star = 200 * np.exp(-(((xs - x) ** 2 + (ys - y) ** 2) / (2 * 2.0**2)))
+    return Image.fromarray((10 + star).astype(np.uint8), mode="L").convert("RGB")
+
+
+@pytest.mark.unit
+def test_alignment_is_stored_as_y_then_x(sn):
+    response = sn.client.post("/sn/align", json={"x": 300, "y": 200, "snap": False})
+    assert response.get_json() == {"x": 300.0, "y": 200.0}
+    assert sn.state.pixel == (200.0, 300.0)  # (Y, X): what the solver reads
+    assert config.Config().active_target_pixel() == (200.0, 300.0)
+    assert "reload_config" in sn.ui.messages
+
+
+@pytest.mark.unit
+def test_alignment_snaps_a_tap_onto_the_star_beside_it(sn):
+    sn.server.camera_image = FakeCamera(star_frame(300.0, 200.0))
+    result = sn.client.post(
+        "/sn/align", json={"x": 306, "y": 195, "snap": True}
+    ).get_json()
+    assert result["x"] == pytest.approx(300.5, abs=1.0)
+    assert result["y"] == pytest.approx(200.5, abs=1.0)
+
+
+@pytest.mark.unit
+def test_alignment_keeps_the_tap_when_there_is_no_star(sn):
+    blank = Image.new("RGB", (512, 512), (12, 12, 12))
+    sn.server.camera_image = FakeCamera(blank)
+    result = sn.client.post(
+        "/sn/align", json={"x": 100, "y": 400, "snap": True}
+    ).get_json()
+    assert result == {"x": 100.0, "y": 400.0}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("x, y", [(-1, 10), (10, 600), (None, 5)])
+def test_alignment_outside_the_frame_is_rejected(sn, x, y):
+    assert sn.client.post("/sn/align", json={"x": x, "y": y}).status_code == 400
+    assert sn.state.pixel == (256.0, 256.0)
+
+
+@pytest.mark.unit
+def test_daylight_exposure_is_always_handed_back(sn, monkeypatch):
+    sn.client.post("/sn/camera/mode", json={"mode": "day"})
+    assert sn.camera.messages == ["set_exp:native"]
+    assert sn.client.get("/sn/state").get_json()["camera"]["day_mode"] is True
+
+    # The page went away without switching back: the next poll after the
+    # hold time restores night exposure by itself.
+    real_time = starnudge_web.time.time
+    monkeypatch.setattr(starnudge_web.time, "time", lambda: real_time() + 600)
+    assert sn.client.get("/sn/state").get_json()["camera"]["day_mode"] is False
+    assert sn.camera.messages == ["set_exp:native", "set_exp:auto"]
+
+
+@pytest.mark.unit
+def test_camera_and_focus_without_a_camera(sn):
+    assert sn.client.get("/sn/camera.jpg").status_code == 503
+    assert sn.client.get("/sn/focus").get_json() == {"available": False}
+
+
+@pytest.mark.unit
+def test_focus_reports_a_star_size(sn):
+    sn.server.camera_image = FakeCamera(star_frame(256.0, 256.0))
+    reading = sn.client.get("/sn/focus").get_json()
+    assert reading["available"] is True
+    assert reading["stars"] >= 1
+    assert 1.0 < reading["hfd"] < 12.0
+    jpeg = sn.client.get("/sn/camera.jpg")
+    assert jpeg.status_code == 200 and jpeg.data[:2] == b"\xff\xd8"
+
+
+@pytest.mark.unit
+def test_unknown_power_action_does_nothing(sn):
+    assert sn.client.post("/sn/power", json={"action": "explode"}).status_code == 400
+
+
+# --------------------------------------------------------------------------- #
+# Front door and build profile
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.unit
+def test_front_door_is_the_phone_page(sn):
+    response = sn.client.get("/")
+    assert response.status_code == 302 and response.headers["Location"] == "/go"
+    assert sn.client.get("/?classic=1").status_code == 200
+    page = sn.client.get("/go")
+    assert page.status_code == 200 and b"StarNudge" in page.data
+
+
+@pytest.mark.unit
+def test_excluded_catalogs_come_from_config_and_key_the_cache(monkeypatch, tmp_path):
+    monkeypatch.setattr(config.utils, "data_dir", tmp_path)
+    assert starnudge.excluded_catalogs() == frozenset({"WDS"})  # shipped default
+    assert catalog_cache._fingerprint()["excluded_catalogs"] == ["WDS"]
+
+    cfg = config.Config()
+    cfg.set_option("excluded_catalogs", [])
+    assert starnudge.excluded_catalogs() == frozenset()
+    assert catalog_cache._fingerprint()["excluded_catalogs"] == []

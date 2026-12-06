@@ -84,6 +84,14 @@ then
     touch /home/pifinder/PiFinder_data/migrations/v2.6.1
 fi
 
+# starnudge_1
+# StarNudge identity (Wi-Fi name, hostname) and compressed RAM swap
+if ! [ -f "/home/pifinder/PiFinder_data/migrations/starnudge_1" ]
+then
+    source /home/pifinder/PiFinder/migration_source/starnudge_1.sh
+    touch /home/pifinder/PiFinder_data/migrations/starnudge_1
+fi
+
 # DONE
 echo "Post Update Complete"
 

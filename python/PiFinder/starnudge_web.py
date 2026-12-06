@@ -1,0 +1,1066 @@
+#!/usr/bin/python
+# -*- coding:utf-8 -*-
+"""
+StarNudge phone interface
+=========================
+
+StarNudge has no screen, keypad or GPS: a phone's browser is the whole user
+interface. This module adds that interface to PiFinder's web server:
+
+* ``/go``            the single-page phone app (``views/starnudge.html``)
+* ``/sn/state``      everything the page shows, polled a few times a second
+* ``/sn/time``       the phone tells the device what time it is
+* ``/sn/sites``      saved observing sites (PiFinder's Locations)
+* ``/sn/search``     find an object by name or designation
+* ``/sn/tonight``    showpiece objects that are up right now
+* ``/sn/target``     choose / clear the push-to target
+* ``/sn/camera.jpg`` the latest camera frame
+* ``/sn/focus``      focus quality (HFD) of the latest frame
+* ``/sn/camera/mode`` daylight / night exposure, for daytime alignment
+* ``/sn/align``      tell the finder where the telescope is pointing in the frame
+* ``/sn/power``      clean shutdown / restart
+
+It is registered from ``Server.__init__`` the same way ``api_extensions`` is,
+and keeps its hands off the rest of the server. Everything runs in the web
+server process, so the object search reads the SQLite database directly
+instead of the in-memory catalogs (which live in the main process).
+
+None of these routes need the web password: the device serves its own open
+Wi-Fi network at the eyepiece, and nothing here changes system settings.
+"""
+
+import datetime
+import io
+import json
+import logging
+import math
+import re
+import sqlite3
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from flask import Response, redirect, request
+
+from PiFinder import calc_utils, config, starnudge, utils
+from PiFinder.calc_utils import sf_utils
+from PiFinder.obj_types import OBJ_TYPES
+
+logger = logging.getLogger("StarNudge.Web")
+
+# Catalogs shown as the object's main designation, best first.
+_TITLE_PRIORITY = ["M", "NGC", "IC", "C", "Str", "Sh2", "B", "Col", "Arp", "Abl", "H"]
+
+# What a user may type in front of a number, mapped to a catalog code.
+_PREFIX_ALIASES = {
+    "m": "M",
+    "messier": "M",
+    "c": "C",
+    "caldwell": "C",
+    "ngc": "NGC",
+    "n": "NGC",
+    "ic": "IC",
+    "sh": "Sh2",
+    "sh2": "Sh2",
+    "sharpless": "Sh2",
+    "b": "B",
+    "barnard": "B",
+    "arp": "Arp",
+    "abell": "Abl",
+    "abl": "Abl",
+    "col": "Col",
+    "cr": "Col",
+    "collinder": "Col",
+    "h": "H",
+    "herschel": "H",
+}
+
+_DESIGNATION_RE = re.compile(r"^\s*([a-zA-Z]+[a-zA-Z0-9]*?)[\s\-]*(\d+)\s*$")
+
+# Herschel-style listings ("H VIII 22") stored in the names table
+_ROMAN_LISTING_RE = re.compile(r"^[A-Za-z]{1,4}[\s\-]+[IVXLC]+[\s\-]+\d+")
+
+# Solar-system bodies offered as targets, with the names sf_utils uses.
+_PLANETS = [
+    "MOON",
+    "MERCURY",
+    "VENUS",
+    "MARS",
+    "JUPITER",
+    "SATURN",
+    "URANUS",
+    "NEPTUNE",
+]
+
+# Catalogs that make up the "Tonight's best" list.
+_SHOWPIECE_CATALOGS = ("M", "C", "Str")
+
+_TONIGHT_MIN_ALT = 20.0
+# While the Sun is up (or nearly), nothing this close to it is ever offered
+# as a target: sweeping a telescope across the Sun blinds.
+_SUN_UP_ALT = -6.0
+_SUN_KEEP_OUT_DEG = 30.0
+_ON_TARGET_DEG = 0.25
+_DAY_MODE_SECONDS = 90
+_CAMERA_NATIVE = 512
+
+
+def _json(data: Any, status: int = 200) -> Response:
+    return Response(
+        json.dumps(data, default=str, ensure_ascii=False),
+        status=status,
+        content_type="application/json; charset=utf-8",
+    )
+
+
+def _first_mag(mag_json: Optional[str]) -> Optional[float]:
+    """The headline magnitude out of the objects.mag JSON blob, if any."""
+    if not mag_json:
+        return None
+    try:
+        data = json.loads(mag_json)
+    except (TypeError, ValueError):
+        return None
+    value = data.get("filter_mag") if isinstance(data, dict) else None
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(value) or value > 30:
+        return None
+    return round(value, 1)
+
+
+def parse_designation(text: str) -> Optional[Tuple[str, int]]:
+    """``"m31"`` / ``"NGC 7000"`` / ``"sh2-155"`` -> ``("M", 31)`` etc.
+
+    Returns None when the text is not "<catalog><number>". An unknown
+    prefix is passed through as typed so any catalog code in the database
+    can be matched case-insensitively by the caller.
+    """
+    match = _DESIGNATION_RE.match(text or "")
+    if not match:
+        return None
+    prefix, number = match.group(1), int(match.group(2))
+    return _PREFIX_ALIASES.get(prefix.lower(), prefix), number
+
+
+def _is_common_name(name: str) -> bool:
+    """True for a real name ("Orion Nebula"), False for another catalog
+    listing that happens to live in the names table ("NGC 224", "H VIII 22")."""
+    if parse_designation(name) is not None or name.startswith("WDS"):
+        return False
+    return _ROMAN_LISTING_RE.match(name) is None
+
+
+def angular_separation(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
+    """Great-circle distance in degrees between two RA/Dec points (degrees)."""
+    r1, d1, r2, d2 = (math.radians(v) for v in (ra1, dec1, ra2, dec2))
+    cos_sep = math.sin(d1) * math.sin(d2) + math.cos(d1) * math.cos(d2) * math.cos(
+        r1 - r2
+    )
+    return math.degrees(math.acos(max(-1.0, min(1.0, cos_sep))))
+
+
+class _Target:
+    """Minimal ``.ra`` / ``.dec`` holder accepted by ``calc_utils.aim_degrees``."""
+
+    def __init__(self, ra: float, dec: float):
+        self.ra = ra
+        self.dec = dec
+
+
+class ObjectFinder:
+    """Read-only object lookup straight from PiFinder's objects database."""
+
+    def __init__(self, db_path=None, excluded=None):
+        self.db_path = str(db_path or utils.pifinder_db)
+        self.excluded = set(
+            excluded if excluded is not None else starnudge.excluded_catalogs()
+        )
+        self._showpieces: Optional[List[Dict]] = None
+        self._lock = threading.Lock()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    # -- building result records ------------------------------------------- #
+
+    def _records_for(
+        self, conn, object_ids: List[int], prefer: Optional[str] = None
+    ) -> Dict[int, Dict]:
+        """One display record per object id (objects outside every kept
+        catalog are dropped). ``prefer`` is a catalog code to title the
+        records by when the object is listed in it (what the user typed)."""
+        if not object_ids:
+            return {}
+        marks = ",".join("?" * len(object_ids))
+        listings: Dict[int, List[Tuple[str, int]]] = {}
+        for row in conn.execute(
+            f"SELECT object_id, catalog_code, sequence FROM catalog_objects "
+            f"WHERE object_id IN ({marks})",
+            object_ids,
+        ):
+            if row["catalog_code"] in self.excluded:
+                continue
+            listings.setdefault(row["object_id"], []).append(
+                (row["catalog_code"], row["sequence"])
+            )
+
+        names: Dict[int, List[str]] = {}
+        for row in conn.execute(
+            f"SELECT object_id, common_name FROM names "
+            f"WHERE object_id IN ({marks}) ORDER BY rowid",
+            object_ids,
+        ):
+            names.setdefault(row["object_id"], []).append(row["common_name"])
+
+        records: Dict[int, Dict] = {}
+        for row in conn.execute(
+            f"SELECT id, obj_type, ra, dec, const, mag FROM objects "
+            f"WHERE id IN ({marks})",
+            object_ids,
+        ):
+            entries = listings.get(row["id"])
+            if not entries:
+                continue
+
+            def rank(entry):
+                code = entry[0]
+                if prefer is not None and code.lower() == prefer.lower():
+                    return -1
+                return (
+                    _TITLE_PRIORITY.index(code)
+                    if code in _TITLE_PRIORITY
+                    else len(_TITLE_PRIORITY)
+                )
+
+            entries.sort(key=rank)
+            code, sequence = entries[0]
+            title = f"{code} {sequence}"
+            # First name that is a real name, not another designation
+            common = ""
+            for name in names.get(row["id"], []):
+                if _is_common_name(name):
+                    common = name
+                    break
+            if code == "Str" and common:
+                title = common
+                common = ""
+            records[row["id"]] = {
+                "key": f"o:{row['id']}",
+                "title": title,
+                "name": common,
+                "also": [f"{c} {s}" for c, s in entries[1:4]],
+                "catalog": code,
+                "type": OBJ_TYPES.get(row["obj_type"], row["obj_type"] or ""),
+                "type_code": row["obj_type"],
+                "const": row["const"] or "",
+                "mag": _first_mag(row["mag"]),
+                "ra": float(row["ra"]),
+                "dec": float(row["dec"]),
+            }
+        return records
+
+    # -- public lookups ----------------------------------------------------- #
+
+    def get(self, object_id: int) -> Optional[Dict]:
+        with self._connect() as conn:
+            return self._records_for(conn, [int(object_id)]).get(int(object_id))
+
+    def search(self, text: str, limit: int = 25) -> List[Dict]:
+        """Objects matching a designation ("m 31") or part of a name."""
+        text = (text or "").strip()
+        if not text:
+            return []
+        ordered_ids: List[int] = []
+        prefer: Optional[str] = None
+        with self._connect() as conn:
+            designation = parse_designation(text)
+            if designation is not None:
+                code, number = designation
+                if code not in self.excluded:
+                    for row in conn.execute(
+                        "SELECT object_id FROM catalog_objects "
+                        "WHERE catalog_code = ? COLLATE NOCASE AND sequence = ?",
+                        (code, number),
+                    ):
+                        ordered_ids.append(row["object_id"])
+                if ordered_ids:
+                    prefer = code
+
+            pattern = text.replace("%", "").replace("_", " ")
+            rows = []
+            if not ordered_ids:
+                # A designation that hit is the whole answer ("m 4" must not
+                # also list every name containing "m 4"); otherwise match names.
+                rows = conn.execute(
+                    "SELECT object_id, common_name FROM names "
+                    "WHERE common_name LIKE ? LIMIT 400",
+                    (f"%{pattern}%",),
+                ).fetchall()
+            lowered = pattern.lower()
+
+            def name_rank(row):
+                name = row["common_name"].lower()
+                if name == lowered:
+                    return 0
+                if name.startswith(lowered):
+                    return 1
+                if f" {lowered}" in name:
+                    return 2
+                return 3
+
+            for row in sorted(rows, key=name_rank):
+                if row["object_id"] not in ordered_ids:
+                    ordered_ids.append(row["object_id"])
+
+            ordered_ids = ordered_ids[:120]
+            records = self._records_for(conn, ordered_ids, prefer)
+
+        results = [records[oid] for oid in ordered_ids if oid in records]
+        return results[:limit]
+
+    def showpieces(self) -> List[Dict]:
+        """Messier, Caldwell and named bright stars; loaded once."""
+        with self._lock:
+            if self._showpieces is None:
+                codes = [c for c in _SHOWPIECE_CATALOGS if c not in self.excluded]
+                marks = ",".join("?" * len(codes))
+                with self._connect() as conn:
+                    ids = [
+                        row["object_id"]
+                        for row in conn.execute(
+                            f"SELECT DISTINCT object_id FROM catalog_objects "
+                            f"WHERE catalog_code IN ({marks})",
+                            codes,
+                        )
+                    ]
+                    records = self._records_for(conn, ids)
+                self._showpieces = list(records.values())
+            return self._showpieces
+
+
+class StarNudgeWeb:
+    """State and request handlers for the phone page."""
+
+    def __init__(self, server_instance):
+        self.server = server_instance
+        self.finder = ObjectFinder()
+        self.target: Optional[Dict] = None
+        self.site_name: Optional[str] = None
+        self._default_site_tried = False
+        self._sf_location: Optional[Tuple[float, float, float]] = None
+        self._planet_cache: Tuple[float, Dict] = (0.0, {})
+        self._sun: Optional[Dict] = None
+        self._last_activity_ping = 0.0
+        self._day_until = 0.0
+        self._options: Tuple[float, Dict[str, Any]] = (0.0, {})
+
+    def _option(self, name: str, default: Any = None) -> Any:
+        """A config option, re-read from disk at most every few seconds (the
+        state poll runs several times a second)."""
+        stamp, cached = self._options
+        if time.time() - stamp > 5:
+            cfg = config.Config()
+            cached = {
+                "screen_direction": cfg.get_option("screen_direction"),
+                "pushto_az_arrows": cfg.get_option("pushto_az_arrows", "Default"),
+            }
+            self._options = (time.time(), cached)
+        return cached.get(name, default)
+
+    # -- shared-state helpers ------------------------------------------------ #
+
+    @property
+    def shared_state(self):
+        return self.server.shared_state
+
+    def _now(self) -> Optional[datetime.datetime]:
+        try:
+            return self.shared_state.datetime()
+        except Exception:
+            return None
+
+    def _location(self):
+        """The current Location if it is locked, else None; also keeps this
+        process's skyfield observer in step with it."""
+        try:
+            location = self.shared_state.location()
+        except Exception:
+            return None
+        if location is None or not getattr(location, "lock", False):
+            return None
+        key = (location.lat, location.lon, location.altitude)
+        if key != self._sf_location:
+            sf_utils.set_location(*key)
+            self._sf_location = key
+        return location
+
+    def _altaz(self, ra: float, dec: float, dt) -> Tuple[Optional[float], ...]:
+        try:
+            alt, az = sf_utils.radec_to_altaz(ra, dec, dt)
+            return float(alt), float(az)
+        except Exception as e:
+            logger.debug("alt/az failed: %s", e)
+            return None, None
+
+    def _planets(self, dt) -> Dict[str, Dict]:
+        """Planet positions, recomputed at most once a minute."""
+        stamp, cached = self._planet_cache
+        if cached and time.time() - stamp < 60:
+            return cached
+        planets: Dict[str, Dict] = {}
+        try:
+            raw = sf_utils.calc_planets(dt)
+        except Exception as e:
+            logger.debug("planet calc failed: %s", e)
+            raw = {}
+        for name in _PLANETS:
+            info = raw.get(name)
+            if not info:
+                continue
+            ra, dec = info["radec"]
+            alt, az = info["altaz"]
+            try:
+                mag: Optional[float] = round(float(info.get("mag")), 1)
+            except (TypeError, ValueError):
+                mag = None
+            planets[name] = {
+                "key": f"p:{name}",
+                "title": name.capitalize(),
+                "name": "",
+                "also": [],
+                "catalog": "PL",
+                "type": "Moon" if name == "MOON" else "Planet",
+                "type_code": "Pla",
+                "const": "",
+                "mag": mag,
+                "ra": float(ra),
+                "dec": float(dec),
+                "alt": round(float(alt), 1),
+                "az": round(float(az), 1),
+            }
+        sun = raw.get("SUN")
+        if sun:
+            self._sun = {
+                "ra": float(sun["radec"][0]),
+                "dec": float(sun["radec"][1]),
+                "alt": float(sun["altaz"][0]),
+            }
+        if planets:
+            self._planet_cache = (time.time(), planets)
+        return planets
+
+    def _sun_danger(self, dt) -> Optional[Dict]:
+        """The Sun's position while it is up (or in bright twilight), else
+        None. Needs time and site; unknown counts as "not up"."""
+        self._planets(dt)
+        sun = self._sun
+        if sun is None or sun["alt"] < _SUN_UP_ALT:
+            return None
+        return sun
+
+    def _near_sun(self, sun: Optional[Dict], ra: float, dec: float) -> bool:
+        if sun is None:
+            return False
+        return angular_separation(sun["ra"], sun["dec"], ra, dec) < _SUN_KEEP_OUT_DEG
+
+    def _with_altaz(self, record: Dict, dt, located: bool) -> Dict:
+        out = dict(record)
+        if located and dt is not None and "alt" not in out:
+            alt, az = self._altaz(out["ra"], out["dec"], dt)
+            out["alt"] = None if alt is None else round(alt, 1)
+            out["az"] = None if az is None else round(az, 1)
+        return out
+
+    # -- time and place ------------------------------------------------------ #
+
+    def set_time(self, epoch_ms: float) -> Dict:
+        """Take the phone's clock as the device's observing time."""
+        phone = datetime.datetime.fromtimestamp(
+            float(epoch_ms) / 1000.0, tz=datetime.timezone.utc
+        )
+        if phone.year < 2024:
+            raise ValueError("That clock is not set")
+        current = self._now()
+        if current is None or abs((current - phone).total_seconds()) > 20:
+            # Forced: with no GPS the phone is the only clock there is
+            self.server.gps_queue.put(("time_force", phone))
+            return {"set": True}
+        return {"set": False}
+
+    def _apply_site(self, name: str, lat: float, lon: float, altitude: float):
+        queue = self.server.gps_queue
+        # A location that came from the web is otherwise kept for the whole
+        # session; reset first so choosing a different site takes effect.
+        queue.put(("reset", None))
+        queue.put(
+            (
+                "fix",
+                {
+                    "lat": float(lat),
+                    "lon": float(lon),
+                    "altitude": float(altitude),
+                    "error_in_m": 0,
+                    "source": "WEB",
+                    "lock": True,
+                    "lock_type": 3,
+                },
+            )
+        )
+        self.site_name = name
+
+    def sites(self) -> List[Dict]:
+        cfg = config.Config()
+        return [
+            {
+                "index": index,
+                "name": loc.name,
+                "lat": loc.latitude,
+                "lon": loc.longitude,
+                "alt": loc.height,
+                "is_default": bool(loc.is_default),
+            }
+            for index, loc in enumerate(cfg.locations.locations)
+        ]
+
+    def choose_site(self, index: int) -> Dict:
+        cfg = config.Config()
+        locations = cfg.locations.locations
+        if not 0 <= index < len(locations):
+            raise ValueError("No such site")
+        chosen = locations[index]
+        cfg.locations.set_default(chosen)
+        cfg.save_locations()
+        self.server.ui_queue.put("reload_config")
+        self._apply_site(chosen.name, chosen.latitude, chosen.longitude, chosen.height)
+        return {"name": chosen.name}
+
+    def add_site(self, name: str, lat: float, lon: float, altitude: float) -> Dict:
+        from PiFinder.locations import Location
+
+        name = (name or "").strip() or "My site"
+        lat, lon, altitude = float(lat), float(lon), float(altitude or 0)
+        if not -90 <= lat <= 90:
+            raise ValueError("Latitude must be between -90 and 90")
+        if not -180 <= lon <= 180:
+            raise ValueError("Longitude must be between -180 and 180")
+        if not -1000 <= altitude <= 10000:
+            raise ValueError("Altitude must be between -1000 and 10000 meters")
+        cfg = config.Config()
+        new_site = Location(
+            name=name,
+            latitude=lat,
+            longitude=lon,
+            height=altitude,
+            error_in_m=0,
+            source="StarNudge",
+        )
+        cfg.locations.add_location(new_site)
+        cfg.locations.set_default(new_site)
+        cfg.save_locations()
+        self.server.ui_queue.put("reload_config")
+        self._apply_site(name, lat, lon, altitude)
+        return {"name": name}
+
+    def delete_site(self, index: int) -> Dict:
+        cfg = config.Config()
+        locations = cfg.locations.locations
+        if not 0 <= index < len(locations):
+            raise ValueError("No such site")
+        cfg.locations.remove_location(locations[index])
+        cfg.save_locations()
+        self.server.ui_queue.put("reload_config")
+        return {"deleted": True}
+
+    def _load_default_site_once(self):
+        """With no GPS, start each session at the saved default site."""
+        if self._default_site_tried:
+            return
+        self._default_site_tried = True
+        try:
+            location = self.shared_state.location()
+            if location is not None and getattr(location, "lock", False):
+                return  # something (a GPS, the old web page) already set it
+            default = config.Config().locations.default_location
+            if default is not None:
+                self._apply_site(
+                    default.name, default.latitude, default.longitude, default.height
+                )
+        except Exception as e:
+            logger.warning("Could not load default site: %s", e)
+
+    # -- targets ------------------------------------------------------------- #
+
+    def set_target(self, key: str) -> Dict:
+        kind, _, value = (key or "").partition(":")
+        if kind == "o":
+            record = self.finder.get(int(value))
+            if record is None:
+                raise ValueError("Unknown object")
+        elif kind == "p":
+            dt = self._now()
+            if dt is None or self._location() is None:
+                raise ValueError("Set the time and site first")
+            record = self._planets(dt).get(value.upper())
+            if record is None:
+                raise ValueError("Unknown planet")
+        else:
+            raise ValueError("Unknown target")
+        dt = self._now()
+        if dt is not None and self._location() is not None:
+            if self._near_sun(self._sun_danger(dt), record["ra"], record["dec"]):
+                raise ValueError(
+                    f"{record['title']} is too close to the Sun right now. "
+                    "Never point a telescope near the Sun."
+                )
+        self.target = dict(record)
+        return self.target
+
+    def clear_target(self):
+        self.target = None
+
+    def _target_state(self, dt, location, solution) -> Optional[Dict]:
+        target = self.target
+        if target is None:
+            return None
+        out = dict(target)
+        if target["key"].startswith("p:") and dt is not None and location is not None:
+            # Planets move: follow them
+            fresh = self._planets(dt).get(target["key"][2:])
+            if fresh:
+                out.update(ra=fresh["ra"], dec=fresh["dec"])
+                target.update(ra=fresh["ra"], dec=fresh["dec"])
+        out.pop("alt", None)
+        out.pop("az", None)
+        out.update(alt=None, az=None, d_az=None, d_alt=None, sep=None, on_target=False)
+        if dt is not None and location is not None:
+            alt, az = self._altaz(out["ra"], out["dec"], dt)
+            out["alt"] = None if alt is None else round(alt, 1)
+            out["az"] = None if az is None else round(az, 1)
+
+        if solution is not None and solution.has_pointing():
+            try:
+                d_az, d_alt = calc_utils.aim_degrees(
+                    self.shared_state,
+                    "Alt/Az",
+                    self._option("screen_direction"),
+                    _Target(out["ra"], out["dec"]),
+                )
+            except Exception as e:
+                logger.debug("aim_degrees failed: %s", e)
+                d_az, d_alt = None, None
+            if d_az is not None and d_alt is not None:
+                if self._option("pushto_az_arrows", "Default") == "Reverse":
+                    d_az = -d_az
+                out["d_az"] = round(float(d_az), 2)
+                out["d_alt"] = round(float(d_alt), 2)
+            aligned = solution.pointing.aligned.estimate
+            sep = angular_separation(aligned.RA, aligned.Dec, out["ra"], out["dec"])
+            out["sep"] = round(sep, 2)
+            out["on_target"] = sep <= _ON_TARGET_DEG
+        return out
+
+    # -- the big poll --------------------------------------------------------- #
+
+    def state(self, active: bool) -> Dict:
+        self._load_default_site_once()
+        if active:
+            self._ping_activity()
+        self._expire_day_mode()
+
+        dt = self._now()
+        location = self._location()
+
+        solve: Dict[str, Any] = {
+            "solved": False,
+            "age": None,
+            "ra": None,
+            "dec": None,
+            "alt": None,
+            "az": None,
+            "const": "",
+            "stars": None,
+            "source": None,
+        }
+        solution = None
+        try:
+            solution = self.shared_state.solution()
+            solved = bool(self.shared_state.solve_state())
+        except Exception:
+            solved = False
+        if solution is not None and solution.has_pointing():
+            aligned = solution.pointing.aligned.estimate
+            solve.update(
+                solved=solved,
+                ra=round(float(aligned.RA), 3),
+                dec=round(float(aligned.Dec), 3),
+                alt=None if solution.Alt is None else round(float(solution.Alt), 1),
+                az=None if solution.Az is None else round(float(solution.Az), 1),
+                const=solution.constellation or "",
+                source=solution.solve_source.value if solution.solve_source else None,
+            )
+            try:
+                solve["stars"] = solution.diagnostics.Matches
+            except AttributeError:
+                pass
+            if solution.last_solve_success:
+                solve["age"] = round(time.time() - solution.last_solve_success, 1)
+        else:
+            solution = None
+
+        try:
+            target_pixel = self.shared_state.target_pixel()
+        except Exception:
+            target_pixel = None
+
+        return {
+            "product": starnudge.PRODUCT_NAME,
+            "time": {
+                "set": dt is not None,
+                "utc": dt.isoformat() if dt is not None else None,
+            },
+            "site": {
+                "set": location is not None,
+                "name": self.site_name,
+                "lat": None if location is None else round(location.lat, 4),
+                "lon": None if location is None else round(location.lon, 4),
+            },
+            "sun_up": (
+                dt is not None
+                and location is not None
+                and self._sun_danger(dt) is not None
+            ),
+            "solve": solve,
+            "target": self._target_state(dt, location, solution),
+            "align": {
+                "x": None if not target_pixel else round(float(target_pixel[1]), 1),
+                "y": None if not target_pixel else round(float(target_pixel[0]), 1),
+            },
+            "camera": {
+                "available": self.server.camera_image is not None,
+                "day_mode": self._day_until > time.time(),
+            },
+        }
+
+    def _ping_activity(self):
+        """Tell the main loop someone is observing (holds off power-save)."""
+        now = time.time()
+        if now - self._last_activity_ping > 5:
+            self._last_activity_ping = now
+            try:
+                self.server.ui_queue.put("activity")
+            except Exception:
+                pass
+
+    # -- lists --------------------------------------------------------------- #
+
+    def search(self, text: str) -> List[Dict]:
+        dt = self._now()
+        located = self._location() is not None
+        results: List[Dict] = []
+        lowered = (text or "").strip().lower()
+        if lowered and dt is not None and located:
+            for name, planet in self._planets(dt).items():
+                if name.lower().startswith(lowered):
+                    results.append(planet)
+        elif lowered:
+            for name in _PLANETS:
+                if name.lower().startswith(lowered):
+                    results.append(
+                        {
+                            "key": f"p:{name}",
+                            "title": name.capitalize(),
+                            "name": "",
+                            "also": [],
+                            "catalog": "PL",
+                            "type": "Moon" if name == "MOON" else "Planet",
+                            "type_code": "Pla",
+                            "const": "",
+                            "mag": None,
+                            "needs_setup": True,
+                        }
+                    )
+        for record in self.finder.search(text):
+            results.append(self._with_altaz(record, dt, located))
+        return results
+
+    def tonight(self, group: str = "all") -> Dict:
+        dt = self._now()
+        if dt is None or self._location() is None:
+            return {"ready": False, "objects": []}
+        candidates: List[Dict] = list(self._planets(dt).values())
+        for record in self.finder.showpieces():
+            candidates.append(self._with_altaz(record, dt, True))
+
+        groups = {
+            "galaxies": {"Gx"},
+            "clusters": {"OC", "Gb", "C+N"},
+            "nebulae": {"Nb", "PN", "C+N", "DN"},
+            "planets": {"Pla"},
+            "stars": {"*", "D*", "***"},
+        }
+        wanted = groups.get(group)
+        sun = self._sun_danger(dt)
+        visible = []
+        for obj in candidates:
+            if obj.get("alt") is None or obj["alt"] < _TONIGHT_MIN_ALT:
+                continue
+            if self._near_sun(sun, obj["ra"], obj["dec"]):
+                continue
+            if wanted is not None and obj["type_code"] not in wanted:
+                continue
+            if wanted is None and obj["type_code"] in groups["stars"]:
+                continue  # stars only when asked for; they crowd the list
+            visible.append(obj)
+
+        def brightness(obj):
+            # Planets first, then by magnitude; unknown magnitudes last
+            planet = 0 if obj["type_code"] == "Pla" else 1
+            mag = obj["mag"] if obj["mag"] is not None else 99
+            return (planet, mag)
+
+        visible.sort(key=brightness)
+        return {"ready": True, "sun_up": sun is not None, "objects": visible[:60]}
+
+    # -- camera, focus, alignment -------------------------------------------- #
+
+    def _frame(self):
+        image = self.server.camera_image
+        if image is None:
+            return None
+        try:
+            return image.copy()
+        except Exception as e:
+            logger.debug("camera frame unavailable: %s", e)
+            return None
+
+    def camera_jpeg(self, stretch: bool) -> Optional[bytes]:
+        frame = self._frame()
+        if frame is None:
+            return None
+        frame = frame.convert("L")
+        if stretch:
+            import numpy as np
+            from PIL import Image
+
+            # Sky background to black, the brightest stars to white. Working
+            # from the median up keeps the noise floor dark, where a plain
+            # autocontrast would turn a night frame into static.
+            pixels = np.asarray(frame, dtype=np.float32)
+            low = float(np.percentile(pixels, 50))
+            high = max(float(np.percentile(pixels, 99.9)), low + 24.0)
+            pixels = np.clip((pixels - low) * (255.0 / (high - low)), 0, 255)
+            frame = Image.fromarray(pixels.astype(np.uint8), mode="L")
+        buffer = io.BytesIO()
+        frame.save(buffer, format="JPEG", quality=80)
+        return buffer.getvalue()
+
+    def focus(self) -> Dict:
+        frame = self._frame()
+        if frame is None:
+            return {"available": False}
+        import numpy as np
+
+        from PiFinder import focus as focus_module
+
+        result = focus_module.focus_hfd(np.asarray(frame.convert("L")))
+        hfd = result.median_hfd
+        return {
+            "available": True,
+            "hfd": None if hfd is None else round(float(hfd), 2),
+            "stars": int(result.n_used),
+            "too_defocused": bool(result.too_defocused),
+        }
+
+    def set_day_mode(self, on: bool) -> Dict:
+        queue = self.server.camera_command_queue
+        if queue is None:
+            raise ValueError("Camera control is not available")
+        if on:
+            queue.put("set_exp:native")
+            self._day_until = time.time() + _DAY_MODE_SECONDS
+        else:
+            self._restore_night_exposure()
+        return {"day_mode": on}
+
+    def _restore_night_exposure(self):
+        self._day_until = 0.0
+        queue = self.server.camera_command_queue
+        if queue is None:
+            return
+        saved = config.Config().get_option("camera_exp")
+        if saved in (None, "auto"):
+            queue.put("set_exp:auto")
+        else:
+            queue.put(f"set_exp:{saved}")
+
+    def _expire_day_mode(self):
+        """Daylight exposure must never outlive the page that asked for it."""
+        if self._day_until and time.time() > self._day_until:
+            self._restore_night_exposure()
+
+    def power(self, action: str) -> Dict:
+        """Shut the device down cleanly (or restart it). There is no power
+        button on a StarNudge, and pulling the plug risks the SD card."""
+        sys_utils = utils.get_sys_utils()
+        if action == "shutdown":
+            self._restore_night_exposure()
+            threading.Timer(1.0, sys_utils.shutdown).start()
+        elif action == "restart":
+            threading.Timer(1.0, sys_utils.restart_system).start()
+        else:
+            raise ValueError("Unknown power action")
+        return {"action": action}
+
+    def align(self, x: float, y: float, snap: bool) -> Dict:
+        """Record that the telescope is centred on frame pixel (x, y)."""
+        x, y = float(x), float(y)
+        if not (0 <= x <= _CAMERA_NATIVE and 0 <= y <= _CAMERA_NATIVE):
+            raise ValueError("That point is outside the camera frame")
+        if snap:
+            x, y = self._snap_to_star(x, y)
+        target_pixel = (y, x)  # stored (Y, X), as the solver expects
+        cfg = config.Config()
+        cfg.save_target_pixel(target_pixel)
+        self.shared_state.set_target_pixel(target_pixel)
+        self.server.ui_queue.put("reload_config")
+        return {"x": round(x, 1), "y": round(y, 1)}
+
+    def _snap_to_star(self, x: float, y: float, radius: int = 14):
+        """Move a tap onto the centre of the brightest thing next to it."""
+        frame = self._frame()
+        if frame is None:
+            return x, y
+        import numpy as np
+
+        image = np.asarray(frame.convert("L"), dtype=np.float32)
+        height, width = image.shape
+        x0, x1 = max(0, int(x) - radius), min(width, int(x) + radius + 1)
+        y0, y1 = max(0, int(y) - radius), min(height, int(y) + radius + 1)
+        patch = image[y0:y1, x0:x1]
+        if patch.size == 0:
+            return x, y
+        floor = float(np.median(patch))
+        peak = float(patch.max())
+        if peak - floor < 12:
+            return x, y  # nothing star-like here; keep the tap
+        weights = np.clip(patch - (floor + 0.5 * (peak - floor)), 0, None)
+        total = float(weights.sum())
+        if total <= 0:
+            return x, y
+        ys, xs = np.mgrid[y0:y1, x0:x1]
+        return (
+            float((weights * xs).sum() / total) + 0.5,
+            float((weights * ys).sum() / total) + 0.5,
+        )
+
+
+def register_starnudge_routes(app, server_instance) -> StarNudgeWeb:
+    """Attach the StarNudge phone page and its JSON routes to the Flask app."""
+    web = StarNudgeWeb(server_instance)
+    server_instance.starnudge = web
+
+    def _body() -> Dict:
+        return request.get_json(silent=True) or {}
+
+    def _guard(func):
+        try:
+            return _json(func())
+        except (ValueError, TypeError) as e:
+            return _json({"error": str(e) or "Bad request"}, 400)
+        except Exception as e:
+            logger.exception("StarNudge request failed")
+            return _json({"error": str(e)}, 500)
+
+    @app.route("/go")
+    def sn_page():
+        response = Response(
+            app.jinja_env.get_template("starnudge.html").render(
+                product=starnudge.PRODUCT_NAME
+            ),
+            content_type="text/html; charset=utf-8",
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.route("/starnudge")
+    def sn_page_alias():
+        return redirect("/go")
+
+    @app.route("/sn/state")
+    def sn_state():
+        return _guard(lambda: web.state(active=request.args.get("active") == "1"))
+
+    @app.route("/sn/time", methods=["POST"])
+    def sn_time():
+        return _guard(lambda: web.set_time(_body().get("epoch_ms")))
+
+    @app.route("/sn/sites")
+    def sn_sites():
+        return _guard(lambda: {"sites": web.sites()})
+
+    @app.route("/sn/site", methods=["POST"])
+    def sn_site():
+        body = _body()
+        if "index" in body:
+            return _guard(lambda: web.choose_site(int(body["index"])))
+        return _guard(
+            lambda: web.add_site(
+                body.get("name"), body.get("lat"), body.get("lon"), body.get("alt", 0)
+            )
+        )
+
+    @app.route("/sn/site/delete", methods=["POST"])
+    def sn_site_delete():
+        return _guard(lambda: web.delete_site(int(_body().get("index", -1))))
+
+    @app.route("/sn/search")
+    def sn_search():
+        return _guard(lambda: {"objects": web.search(request.args.get("q", ""))})
+
+    @app.route("/sn/tonight")
+    def sn_tonight():
+        return _guard(lambda: web.tonight(request.args.get("group", "all")))
+
+    @app.route("/sn/target", methods=["POST"])
+    def sn_target():
+        return _guard(lambda: {"target": web.set_target(_body().get("key"))})
+
+    @app.route("/sn/target/clear", methods=["POST"])
+    def sn_target_clear():
+        web.clear_target()
+        return _json({"target": None})
+
+    @app.route("/sn/camera.jpg")
+    def sn_camera():
+        data = web.camera_jpeg(stretch=request.args.get("stretch", "1") == "1")
+        if data is None:
+            return _json({"error": "No camera image yet"}, 503)
+        response = Response(data, content_type="image/jpeg")
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.route("/sn/focus")
+    def sn_focus():
+        return _guard(web.focus)
+
+    @app.route("/sn/camera/mode", methods=["POST"])
+    def sn_camera_mode():
+        return _guard(lambda: web.set_day_mode(_body().get("mode") == "day"))
+
+    @app.route("/sn/power", methods=["POST"])
+    def sn_power():
+        return _guard(lambda: web.power(_body().get("action")))
+
+    @app.route("/sn/align", methods=["POST"])
+    def sn_align():
+        body = _body()
+        return _guard(
+            lambda: web.align(body.get("x"), body.get("y"), bool(body.get("snap")))
+        )
+
+    return web
