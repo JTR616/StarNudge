@@ -462,3 +462,202 @@ def test_excluded_catalogs_come_from_config_and_key_the_cache(monkeypatch, tmp_p
     cfg.set_option("excluded_catalogs", [])
     assert starnudge.excluded_catalogs() == frozenset()
     assert catalog_cache._fingerprint()["excluded_catalogs"] == []
+
+
+# --------------------------------------------------------------------------- #
+# Is the pointing current? (field-readiness review)
+#
+# shared_state.solve_state() turns True on the first solve and never goes
+# back, and a failed solve keeps the old position. The phone page must not
+# present that old position as a live lock.
+# --------------------------------------------------------------------------- #
+
+M31_RA, M31_DEC = 10.6847, 41.269
+
+
+def pointing_at(ra, dec, source, fix_age, attempt_age=0.0, matches=40):
+    """A PointingEstimate as the integrator publishes it."""
+    import time as _time
+
+    from PiFinder.types.positioning import (
+        Pointing,
+        PointingAxis,
+        PointingEstimate,
+        SolveDiagnostics,
+        SolveSource,
+    )
+
+    now = _time.time()
+    here = Pointing(RA=ra, Dec=dec, Roll=0.0)
+    estimate = PointingEstimate()
+    estimate.pointing.camera = PointingAxis(solve=here, estimate=here)
+    estimate.pointing.aligned = PointingAxis(solve=here, estimate=here)
+    estimate.solve_source = SolveSource(source)
+    estimate.estimate_time = now - fix_age
+    estimate.last_solve_success = now - fix_age
+    estimate.last_solve_attempt = now - attempt_age
+    estimate.diagnostics = SolveDiagnostics(Matches=matches)
+    return estimate
+
+
+def aim_at_m31(sn, estimate):
+    """Target M31 with the device reporting ``estimate`` as its pointing."""
+    sn.state.solution = lambda: estimate
+    sn.state.solve_state = lambda: True  # the flag that never clears
+    key = sn.client.get("/sn/search?q=m31").get_json()["objects"][0]["key"]
+    assert sn.client.post("/sn/target", json={"key": key}).status_code == 200
+    return sn.client.get("/sn/state").get_json()
+
+
+@pytest.mark.unit
+def test_a_fresh_camera_solve_on_the_target_is_on_target(sn):
+    state = aim_at_m31(sn, pointing_at(M31_RA, M31_DEC, "CAM", fix_age=0.5))
+    assert state["solve"]["status"] == "locked"
+    assert state["solve"]["solved"] is True
+    assert state["target"]["on_target"] is True
+
+
+@pytest.mark.unit
+def test_an_old_position_is_never_shown_as_a_lock_or_on_target(sn):
+    """Clouds, a blocked lens or a dead solver: the last position is still
+    on the target, but it is 40 seconds old."""
+    estimate = pointing_at(M31_RA, M31_DEC, "CAM_FAILED", fix_age=40, matches=0)
+    state = aim_at_m31(sn, estimate)
+    assert state["solve"]["status"] == "lost"
+    assert state["solve"]["solved"] is False
+    assert state["solve"]["age"] == pytest.approx(40, abs=1)
+    assert state["target"]["on_target"] is False
+    # The last known position and distance are still reported
+    assert state["solve"]["ra"] == pytest.approx(M31_RA, abs=0.01)
+    assert state["target"]["sep"] == pytest.approx(0, abs=0.05)
+
+
+@pytest.mark.unit
+def test_a_stale_camera_solve_with_no_newer_attempt_is_lost(sn):
+    """The solver process has died: source still says CAM, nothing updates."""
+    state = aim_at_m31(sn, pointing_at(M31_RA, M31_DEC, "CAM", fix_age=75))
+    assert state["solve"]["status"] == "lost"
+    assert state["target"]["on_target"] is False
+
+
+@pytest.mark.unit
+def test_one_failed_frame_right_after_a_good_one_keeps_the_lock(sn):
+    estimate = pointing_at(M31_RA, M31_DEC, "CAM_FAILED", fix_age=1.5, matches=0)
+    state = aim_at_m31(sn, estimate)
+    assert state["solve"]["status"] == "locked"
+    assert state["target"]["on_target"] is True
+
+
+@pytest.mark.unit
+def test_a_motion_sensor_estimate_is_reported_as_tracking(sn):
+    state = aim_at_m31(sn, pointing_at(M31_RA, M31_DEC, "IMU", fix_age=0.2))
+    assert state["solve"]["status"] == "tracking"
+    assert state["solve"]["solved"] is True
+
+
+@pytest.mark.unit
+def test_no_pointing_yet(sn):
+    state = sn.client.get("/sn/state").get_json()
+    assert state["solve"]["status"] == "none"
+    assert state["solve"]["solved"] is False
+
+
+# -- has part of the device stopped? ----------------------------------------- #
+
+
+def with_camera(sn, frame_age, estimate):
+    import time as _time
+
+    sn.server.camera_image = FakeCamera(Image.new("RGB", (512, 512)))
+    sn.state.last_image_metadata = lambda: {"exposure_end": _time.time() - frame_age}
+    sn.state.solution = lambda: estimate
+    # As if the device had been up for a while
+    sn.web._started -= 600
+    return sn.client.get("/sn/state").get_json()["health"]
+
+
+@pytest.mark.unit
+def test_health_is_fine_while_frames_and_solves_keep_coming(sn):
+    estimate = pointing_at(M31_RA, M31_DEC, "CAM", fix_age=1, attempt_age=1)
+    assert with_camera(sn, 0.5, estimate) == {"ok": True, "problem": None}
+
+
+@pytest.mark.unit
+def test_health_reports_a_camera_that_stopped_sending_frames(sn):
+    estimate = pointing_at(M31_RA, M31_DEC, "CAM", fix_age=200, attempt_age=200)
+    assert with_camera(sn, 200, estimate) == {"ok": False, "problem": "camera"}
+
+
+@pytest.mark.unit
+def test_health_reports_a_solver_that_stopped_looking_at_frames(sn):
+    estimate = pointing_at(M31_RA, M31_DEC, "CAM", fix_age=200, attempt_age=200)
+    assert with_camera(sn, 0.5, estimate) == {"ok": False, "problem": "solver"}
+
+
+@pytest.mark.unit
+def test_health_allows_the_slow_frames_of_power_save(sn):
+    """Asleep, the camera takes one frame every 30 seconds."""
+    estimate = pointing_at(M31_RA, M31_DEC, "CAM", fix_age=29, attempt_age=29)
+    assert with_camera(sn, 29, estimate)["ok"] is True
+
+
+@pytest.mark.unit
+def test_health_reports_when_the_main_program_is_gone(sn):
+    def gone():
+        raise BrokenPipeError()
+
+    sn.server.camera_image = FakeCamera(Image.new("RGB", (512, 512)))
+    sn.state.last_image_metadata = gone
+    response = sn.client.get("/sn/state")
+    assert response.status_code == 200
+    assert response.get_json()["health"] == {"ok": False, "problem": "main"}
+
+
+@pytest.mark.unit
+def test_health_is_quiet_without_a_camera_feed(sn):
+    assert sn.client.get("/sn/state").get_json()["health"]["ok"] is True
+
+
+# -- smaller review fixes ------------------------------------------------------ #
+
+
+@pytest.mark.unit
+def test_a_huge_search_string_is_cut_short_not_run_whole(sn):
+    response = sn.client.get("/sn/search?q=" + "andromeda" + "x" * 6000)
+    assert response.status_code == 200
+    assert response.get_json()["objects"] == []
+    assert len("andromeda") < starnudge_web._MAX_QUERY_LENGTH
+
+
+@pytest.mark.unit
+def test_database_connections_are_closed_after_use(finder):
+    import sqlite3
+
+    with finder._connect() as conn:
+        conn.execute("SELECT 1").fetchone()
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+
+
+@pytest.mark.unit
+def test_planets_are_recomputed_when_the_site_changes(sn):
+    located(sn)
+    sn.web._location()
+    first = sn.web._planets(NIGHT)
+    assert first, "expected planet positions"
+    assert sn.web._planets(NIGHT) is first  # cached for the same site
+
+    sn.state.where.lat = -33.9  # Sydney-ish: every altitude differs
+    sn.state.where.lon = 151.2
+    sn.web._location()
+    second = sn.web._planets(NIGHT)
+    assert second is not first
+    assert second["MOON"]["alt"] != first["MOON"]["alt"]
+
+
+@pytest.mark.unit
+def test_motion_sensor_is_off_by_default_until_its_mounting_is_confirmed(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(config.utils, "data_dir", tmp_path)
+    assert config.Config().get_option("imu_type") == "none"

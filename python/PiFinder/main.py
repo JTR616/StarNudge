@@ -348,6 +348,11 @@ def _build_pygame_keymaps():
     return key_map, ctrl_key_map
 
 
+def web_server_has_died(server_process) -> bool:
+    """True once the web server process has been started and has exited."""
+    return server_process.exitcode is not None
+
+
 def main(
     log_helper: MultiprocLogging,
     script_name=None,
@@ -689,9 +694,22 @@ def main(
         last_battery_watch = 0.0
 
         log_time = True
+        last_web_server_check = time.monotonic()
         # Start of main except handler / loop
         try:
             while True:
+                # StarNudge has no screen or keypad: the web server is the
+                # only way in. If that process has died, stop here so the
+                # service manager restarts the whole program, rather than
+                # leave a device that is running but cannot be reached.
+                if time.monotonic() - last_web_server_check > 5:
+                    last_web_server_check = time.monotonic()
+                    if web_server_has_died(server_process):
+                        raise RuntimeError(
+                            "Web server process stopped (exit code "
+                            f"{server_process.exitcode}); exiting for restart"
+                        )
+
                 # Poll pygame keyboard events
                 if pygame_events_enabled:
                     for event in pygame.event.get():
@@ -1311,7 +1329,16 @@ if __name__ == "__main__":
         from rpi_hardware_pwm import HardwarePWM
 
         cfg = config.Config()
-        imu = importlib.import_module("PiFinder.imu_pi")
+        if cfg.get_option("imu_type", "pi") == "none":
+            # StarNudge: run on camera solves alone. The motion sensor's
+            # mounting inside this enclosure has no entry in the
+            # imu-to-camera table (ImuDeadReckoning._q_imu2cam), so its
+            # dead-reckoning would move the pointing the wrong way between
+            # solves. Set "imu_type": "pi" once that mapping is confirmed.
+            rlogger.warning("imu_type is 'none': motion sensor not used")
+            imu = importlib.import_module("PiFinder.imu_fake")
+        else:
+            imu = importlib.import_module("PiFinder.imu_pi")
         integrator = importlib.import_module("PiFinder.integrator")
 
         # verify and sync GPSD baud rate
@@ -1394,4 +1421,8 @@ if __name__ == "__main__":
         main(log_helper, args.script, args.fps, args.verbose, args.profile_startup)
     except Exception:
         rlogger.exception("Exception in main(). Aborting program.")
+        # Give the log queue a moment to hand this record to the log
+        # process, so the reason for the stop is in pifinder.log (which the
+        # web page can show) and not only in the systemd journal.
+        time.sleep(1)
         os._exit(1)

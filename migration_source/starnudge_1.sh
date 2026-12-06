@@ -17,7 +17,7 @@ After=local-fs.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'modprobe zram && echo 1G > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon -p 100 /dev/zram0 && sysctl -w vm.swappiness=100'
+ExecStart=/bin/sh -c 'grep -q zram0 /proc/swaps || (modprobe zram && echo 1G > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon -p 100 /dev/zram0); sysctl -w vm.swappiness=100'
 ExecStop=/sbin/swapoff /dev/zram0
 
 [Install]

@@ -29,6 +29,7 @@ None of these routes need the web password: the device serves its own open
 Wi-Fi network at the eyepiece, and nothing here changes system settings.
 """
 
+import contextlib
 import datetime
 import io
 import json
@@ -102,6 +103,15 @@ _SUN_UP_ALT = -6.0
 _SUN_KEEP_OUT_DEG = 30.0
 _ON_TARGET_DEG = 0.25
 _DAY_MODE_SECONDS = 90
+# A pointing fix older than this is not shown as current. The camera exposes
+# for at most 1 s and a solve takes well under that, so several frames in a
+# row have failed by the time this passes.
+_FIX_FRESH_SECONDS = 5.0
+# No new camera frame (or no solve attempt on fresh frames) for this long
+# means that part of the device has stopped. Longer than the 30 s capture
+# interval the camera drops to in power-save.
+_STALL_SECONDS = 60.0
+_MAX_QUERY_LENGTH = 64
 _CAMERA_NATIVE = 512
 
 
@@ -183,10 +193,16 @@ class ObjectFinder:
         self._showpieces: Optional[List[Dict]] = None
         self._lock = threading.Lock()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect(self):
+        """A read-only connection that is closed when the block ends
+        (sqlite3's own context manager only ends the transaction)."""
         conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            yield conn
+        finally:
+            conn.close()
 
     # -- building result records ------------------------------------------- #
 
@@ -274,7 +290,7 @@ class ObjectFinder:
 
     def search(self, text: str, limit: int = 25) -> List[Dict]:
         """Objects matching a designation ("m 31") or part of a name."""
-        text = (text or "").strip()
+        text = (text or "").strip()[:_MAX_QUERY_LENGTH]
         if not text:
             return []
         ordered_ids: List[int] = []
@@ -355,11 +371,12 @@ class StarNudgeWeb:
         self.site_name: Optional[str] = None
         self._default_site_tried = False
         self._sf_location: Optional[Tuple[float, float, float]] = None
-        self._planet_cache: Tuple[float, Dict] = (0.0, {})
+        self._planet_cache: Tuple[float, Any, Dict] = (0.0, None, {})
         self._sun: Optional[Dict] = None
         self._last_activity_ping = 0.0
         self._day_until = 0.0
         self._options: Tuple[float, Dict[str, Any]] = (0.0, {})
+        self._started = time.time()
 
     def _option(self, name: str, default: Any = None) -> Any:
         """A config option, re-read from disk at most every few seconds (the
@@ -410,9 +427,10 @@ class StarNudgeWeb:
             return None, None
 
     def _planets(self, dt) -> Dict[str, Dict]:
-        """Planet positions, recomputed at most once a minute."""
-        stamp, cached = self._planet_cache
-        if cached and time.time() - stamp < 60:
+        """Planet positions, recomputed at most once a minute, or at once
+        when the observing site changes (their alt/az depend on it)."""
+        stamp, site, cached = self._planet_cache
+        if cached and site == self._sf_location and time.time() - stamp < 60:
             return cached
         planets: Dict[str, Dict] = {}
         try:
@@ -453,7 +471,7 @@ class StarNudgeWeb:
                 "alt": float(sun["altaz"][0]),
             }
         if planets:
-            self._planet_cache = (time.time(), planets)
+            self._planet_cache = (time.time(), self._sf_location, planets)
         return planets
 
     def _sun_danger(self, dt) -> Optional[Dict]:
@@ -625,7 +643,14 @@ class StarNudgeWeb:
     def clear_target(self):
         self.target = None
 
-    def _target_state(self, dt, location, solution) -> Optional[Dict]:
+    def _target_state(
+        self, dt, location, solution, fix_ok: bool = True
+    ) -> Optional[Dict]:
+        """The chosen target with where it is and how far to move.
+
+        ``fix_ok`` is False when the last pointing fix is stale: the
+        separation and arrows are still reported (they describe the last
+        known position) but "on target" is never claimed from old data."""
         target = self.target
         if target is None:
             return None
@@ -663,8 +688,61 @@ class StarNudgeWeb:
             aligned = solution.pointing.aligned.estimate
             sep = angular_separation(aligned.RA, aligned.Dec, out["ra"], out["dec"])
             out["sep"] = round(sep, 2)
-            out["on_target"] = sep <= _ON_TARGET_DEG
+            out["on_target"] = fix_ok and sep <= _ON_TARGET_DEG
         return out
+
+    # -- is the pointing current? ------------------------------------------- #
+
+    @staticmethod
+    def _fix_age(solution, now: float) -> Optional[float]:
+        """Seconds since the reading behind the shown position was taken.
+
+        After a failed solve the integrator keeps the old position and leaves
+        ``estimate_time`` alone, so that (or the last successful solve) is the
+        true age of what is on screen."""
+        stamps = [t for t in (solution.estimate_time, solution.last_solve_success) if t]
+        if not stamps:
+            return None
+        return max(0.0, now - max(stamps))
+
+    @staticmethod
+    def _fix_status(source: Optional[str], age: Optional[float]) -> str:
+        """locked: fresh camera solve. tracking: fresh motion-sensor estimate.
+        lost: there is an old position but nothing current."""
+        if age is None or age > _FIX_FRESH_SECONDS:
+            return "lost"
+        if source == "IMU":
+            return "tracking"
+        if source == "CAM":
+            return "locked"
+        # CAM_FAILED: the newest frame did not solve; the position is from
+        # the last good one, still inside the freshness window.
+        return "locked"
+
+    def _health(self, now: float) -> Dict[str, Any]:
+        """Has the camera or the solver stopped? Judged from how old their
+        last output is, since this process cannot see the others directly."""
+        health: Dict[str, Any] = {"ok": True, "problem": None}
+        if self.server.camera_image is None:
+            return health
+        try:
+            frame_end = float(
+                self.shared_state.last_image_metadata().get("exposure_end") or 0
+            )
+            attempt = float(self.shared_state.solution().last_solve_attempt or 0)
+        except Exception:
+            # The shared state itself is unreachable: the main program is gone
+            return {"ok": False, "problem": "main"}
+        up_for = now - self._started
+        if frame_end <= 0:
+            if up_for > _STALL_SECONDS:
+                health.update(ok=False, problem="camera")
+            return health
+        if now - frame_end > _STALL_SECONDS:
+            health.update(ok=False, problem="camera")
+        elif frame_end - attempt > _STALL_SECONDS and up_for > _STALL_SECONDS:
+            health.update(ok=False, problem="solver")
+        return health
 
     # -- the big poll --------------------------------------------------------- #
 
@@ -678,6 +756,7 @@ class StarNudgeWeb:
         location = self._location()
 
         solve: Dict[str, Any] = {
+            "status": "none",
             "solved": False,
             "age": None,
             "ra": None,
@@ -691,26 +770,32 @@ class StarNudgeWeb:
         solution = None
         try:
             solution = self.shared_state.solution()
-            solved = bool(self.shared_state.solve_state())
         except Exception:
-            solved = False
+            solution = None
+        now = time.time()
         if solution is not None and solution.has_pointing():
             aligned = solution.pointing.aligned.estimate
+            source = solution.solve_source.value if solution.solve_source else None
+            age = self._fix_age(solution, now)
+            status = self._fix_status(source, age)
             solve.update(
-                solved=solved,
+                status=status,
+                # "solved" means a current fix, not "has ever solved": the
+                # shared solve_state flag stays set for good after the first
+                # solve, even while every later frame fails.
+                solved=status in ("locked", "tracking"),
+                age=None if age is None else round(age, 1),
                 ra=round(float(aligned.RA), 3),
                 dec=round(float(aligned.Dec), 3),
                 alt=None if solution.Alt is None else round(float(solution.Alt), 1),
                 az=None if solution.Az is None else round(float(solution.Az), 1),
                 const=solution.constellation or "",
-                source=solution.solve_source.value if solution.solve_source else None,
+                source=source,
             )
             try:
                 solve["stars"] = solution.diagnostics.Matches
             except AttributeError:
                 pass
-            if solution.last_solve_success:
-                solve["age"] = round(time.time() - solution.last_solve_success, 1)
         else:
             solution = None
 
@@ -737,7 +822,10 @@ class StarNudgeWeb:
                 and self._sun_danger(dt) is not None
             ),
             "solve": solve,
-            "target": self._target_state(dt, location, solution),
+            "target": self._target_state(
+                dt, location, solution, fix_ok=bool(solve["solved"])
+            ),
+            "health": self._health(now),
             "align": {
                 "x": None if not target_pixel else round(float(target_pixel[1]), 1),
                 "y": None if not target_pixel else round(float(target_pixel[0]), 1),

@@ -99,3 +99,46 @@ def test_the_write_keeps_the_file_mode_and_leaves_no_temp_file(config_dir):
     assert mode == 0o644
     leftovers = [p.name for p in config_dir.iterdir() if p.suffix == ".tmp"]
     assert leftovers == []
+
+
+# --------------------------------------------------------------------------- #
+# A damaged config.json must not stop the device from starting
+# (StarNudge field-readiness review). Power pulled mid-write, or a worn SD
+# card, can leave the file cut short. With no screen there is no way to see
+# why the device will not come up, so start on defaults instead.
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "damaged",
+    ['{"camera_exp": 4000', "", "\x00\x00\x00\x00", "[1, 2, 3]", "null"],
+    ids=["cut-short", "empty", "zeroed", "a-list", "null"],
+)
+def test_a_damaged_config_file_falls_back_to_defaults(config_dir, damaged):
+    (config_dir / "config.json").write_text(damaged)
+
+    cfg = config.Config()  # used to raise and stop startup
+
+    assert cfg.get_option("target_pixel") == [256, 256]
+    # The bad file is kept for inspection, out of the way
+    assert (config_dir / "config.json.damaged").read_text() == damaged
+
+
+@pytest.mark.unit
+def test_settings_can_be_saved_again_after_a_damaged_file(config_dir):
+    (config_dir / "config.json").write_text('{"camera_exp": 4000')
+    cfg = config.Config()
+
+    cfg.set_option("target_pixel", [100.0, 200.0])
+
+    assert read_config(config_dir) == {"target_pixel": [100.0, 200.0]}
+    assert config.Config().get_option("target_pixel") == [100.0, 200.0]
+
+
+@pytest.mark.unit
+def test_a_good_config_file_is_left_alone(config_dir):
+    write_config(config_dir, {"camera_exp": 400000})
+
+    assert config.Config().get_option("camera_exp") == 400000
+    assert not (config_dir / "config.json.damaged").exists()

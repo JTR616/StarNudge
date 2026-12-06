@@ -23,8 +23,20 @@ What StarNudge changes (branch `starnudge`):
 * **Wi-Fi network `StarNudgeAP`** (WPA2, password `starnudge`; change it in
   `/etc/hostapd/hostapd.conf`), **network name `starnudge`.**
 
+* **Honest status.** The phone page shows a position as current only while
+  fresh solves keep arriving; an old one is dimmed and labelled with its age,
+  and a camera or solver that has stopped is reported with a prompt to restart.
+* **Recovers by itself.** systemd restarts the software if it crashes, is
+  killed for memory, or its web server dies; a damaged `config.json` is moved
+  aside and the device starts on defaults.
+* **Motion sensor off by default** (`"imu_type": "none"`). The BNO055's
+  mounting in this case has no entry in PiFinder's IMU-to-camera table, so its
+  dead-reckoning between solves cannot be trusted yet. Set `"imu_type": "pi"`
+  in `~/PiFinder_data/config.json` once the mapping has been confirmed.
+
 All of it is switched by options in `default_config.json` (`gps_type`,
-`keyboard_type`, `excluded_catalogs`, `preload_ui`, `starnudge_home`).
+`keyboard_type`, `imu_type`, `excluded_catalogs`, `preload_ui`,
+`starnudge_home`).
 
 **Install** on a Pi already running a PiFinder SD card image, with the Pi on a
 Wi-Fi network that has internet:

@@ -71,6 +71,8 @@
   .move.done .arrow, .move.done .deg { color: var(--dim); }
   #bull { display: block; margin: 0 auto; width: 100%; max-width: 340px; height: auto; }
   #go-status { text-align: center; font-size: 14px; color: var(--dim); min-height: 20px; margin: 8px 0 14px; }
+  #go-some.stale .moves, #go-some.stale #bull { opacity: .35; }
+  #go-some.stale #go-status { color: var(--bright); }
   #ontarget { display: none; text-align: center; font-size: 26px; font-weight: 800; color: var(--bright);
     border: 2px solid var(--bright); border-radius: 14px; padding: 14px; margin: 14px 0; }
 
@@ -222,18 +224,28 @@
   "use strict";
   var $ = function (id) { return document.getElementById(id); };
   var tab = "find", state = null, group = "all", searchTimer = null, pollTimer = null;
+  var offline = false, failedPolls = 0;
   var focusOn = false, alignOn = false, camTimer = null, dayPing = 0, pending = null;
 
-  function api(path, body) {
+  function api(path, body, timeoutMs) {
     var opts = body === undefined ? {} : {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
     };
+    /* Give up on a request that hangs (phone drifted off the Wi-Fi) so the
+       page can say so instead of sitting on old numbers. */
+    var timer = null;
+    if (window.AbortController) {
+      var ctl = new AbortController();
+      opts.signal = ctl.signal;
+      timer = setTimeout(function () { ctl.abort(); }, timeoutMs || 20000);
+    }
     return fetch(path, opts).then(function (r) {
       return r.json().then(function (j) {
+        clearTimeout(timer);
         if (!r.ok) { throw new Error(j.error || "Request failed"); }
         return j;
       });
-    });
+    }, function (err) { clearTimeout(timer); throw err; });
   }
 
   function esc(s) {
@@ -273,9 +285,12 @@
   }
   function poll() {
     var active = !document.hidden;
-    api("/sn/state" + (active ? "?active=1" : "")).then(function (s) {
-      state = s; render();
+    api("/sn/state" + (active ? "?active=1" : ""), undefined, 4000).then(function (s) {
+      state = s; failedPolls = 0; offline = false; render();
     }).catch(function () {
+      /* Two misses in a row: stop presenting the last numbers as current */
+      failedPolls += 1;
+      if (failedPolls >= 2) { offline = true; if (state) { render(); } }
       $("chip-sky").textContent = "No connection"; $("chip-sky").className = "chip warn";
     }).then(function () {
       schedulePoll(document.hidden ? 5000 : (tab === "go" ? 400 : 1500));
@@ -292,10 +307,17 @@
     $("chip-site").textContent = s.site.set ? (s.site.name || "Site ✓") : "Set site";
     $("chip-site").className = "chip " + (s.site.set ? "ok" : "warn");
     var sky = $("chip-sky");
-    if (s.solve.solved) {
+    var problem = s.health && !s.health.ok ? s.health.problem : null;
+    if (offline) {
+      sky.textContent = "No connection"; sky.className = "chip warn";
+    } else if (problem) {
+      sky.textContent = problem === "camera" ? "Camera stopped" : "Needs restart"; sky.className = "chip warn";
+    } else if (s.solve.status === "locked") {
       sky.textContent = (s.solve.const || "Sky") + " ✓"; sky.className = "chip ok";
-    } else if (s.solve.ra !== null) {
+    } else if (s.solve.status === "tracking") {
       sky.textContent = "Moving…"; sky.className = "chip";
+    } else if (s.solve.status === "lost") {
+      sky.textContent = "Lost stars"; sky.className = "chip warn";
     } else {
       sky.textContent = "No stars yet"; sky.className = "chip";
     }
@@ -365,6 +387,11 @@
   /* ---------- go ---------- */
   $("clear").onclick = function () { api("/sn/target/clear", {}).then(function () { schedulePoll(0); }); };
 
+  function fmtAge(sec) {
+    if (sec === null || sec === undefined) { return "a while"; }
+    if (sec < 90) { return Math.round(sec) + " s"; }
+    return Math.round(sec / 60) + " min";
+  }
   function fmtDeg(v) {
     var a = Math.abs(v);
     return (a >= 10 ? a.toFixed(0) : a.toFixed(1)) + "°";
@@ -391,15 +418,29 @@
     $("go-sub").textContent = sub;
     setMove("mv-az", t.d_az, "→", "←", "turn right", "turn left");
     setMove("mv-alt", t.d_alt, "↑", "↓", "tilt up", "tilt down");
-    $("ontarget").style.display = t.on_target ? "block" : "none";
+    var status = state.solve.status;
+    var problem = state.health && !state.health.ok ? state.health.problem : null;
+    /* Old numbers are shown dimmed and never as "on target" */
+    var stale = offline || !!problem || status === "lost";
+    $("go-some").classList.toggle("stale", stale);
+    $("ontarget").style.display = (t.on_target && !stale) ? "block" : "none";
     var msg;
-    if (!state.time.set || !state.site.set) {
+    if (offline) {
+      msg = "No connection to StarNudge. Check this phone is still on the StarNudge Wi-Fi.";
+    } else if (problem === "camera") {
+      msg = "The camera has stopped sending pictures. Use Restart on the Setup tab.";
+    } else if (problem) {
+      msg = "StarNudge has stopped working out its position. Use Restart on the Setup tab.";
+    } else if (!state.time.set || !state.site.set) {
       msg = "Set the time and site on the Setup tab to get directions.";
     } else if (t.alt !== null && t.alt < 0) {
       msg = t.title + " is below the horizon right now.";
-    } else if (state.solve.ra === null) {
+    } else if (status === "none" || state.solve.ra === null) {
       msg = "Looking for stars… point at open sky and hold still.";
-    } else if (!state.solve.solved) {
+    } else if (status === "lost") {
+      msg = "Lost the stars. These numbers are from " + fmtAge(state.solve.age) +
+        " ago. Hold still on open sky.";
+    } else if (status === "tracking") {
       msg = "Following your movement. Pause for a moment to lock on.";
     } else {
       msg = "Locked on" + (state.solve.stars ? " · " + state.solve.stars + " stars" : "") +

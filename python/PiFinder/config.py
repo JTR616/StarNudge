@@ -70,9 +70,7 @@ class Config:
         if not os.path.exists(self.config_file_path):
             self._config_dict = {}
         else:
-            with open(self.config_file_path, "r") as config_file:
-                logger.info("Loading config from %s", self.config_file_path)
-                self._config_dict = json.load(config_file)
+            self._config_dict = self._load_config_file()
 
         # Configs written before the rev4 build variants were renamed
         # (v4_* -> rev4_*) still hold the old values; unknown values crash
@@ -157,6 +155,40 @@ class Config:
         else:
             self.locations = locations.Locations.from_dict(loc_config)
 
+    def _load_config_file(self) -> dict:
+        """The settings in config.json, or defaults if the file is damaged.
+
+        A power cut can leave config.json truncated or empty. Every process
+        builds a Config at startup, so letting the parse error escape stops
+        the whole device from starting, and on a build with no screen that
+        can only be repaired over SSH. A damaged file is therefore moved
+        aside (kept for recovery, not deleted) and the device starts on its
+        defaults.
+        """
+        try:
+            with open(self.config_file_path, "r") as config_file:
+                logger.info("Loading config from %s", self.config_file_path)
+                loaded = json.load(config_file)
+            if isinstance(loaded, dict):
+                return loaded
+            problem = "it does not hold a settings object"
+        except (OSError, ValueError) as e:
+            problem = str(e)
+
+        logger.error(
+            "Config file %s is unreadable (%s); starting on default settings",
+            self.config_file_path,
+            problem,
+        )
+        aside = self.config_file_path.with_name(self.config_file_path.name + ".damaged")
+        try:
+            # Another process may already have moved it; that is fine.
+            os.replace(self.config_file_path, aside)
+            logger.error("The damaged config file was kept as %s", aside)
+        except OSError:
+            pass
+        return {}
+
     def save_equipment(self):
         """
         Saves the equipment object state
@@ -229,6 +261,10 @@ class Config:
         try:
             with os.fdopen(fd, "w") as tmp_file:
                 json.dump(settings, tmp_file, indent=4)
+                # On disk before it replaces the old file: without this a
+                # power cut just after the rename can leave an empty config.
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
             os.chmod(tmp_path, mode)  # mkstemp creates the file 0600
             os.replace(tmp_path, self.config_file_path)
         except BaseException:

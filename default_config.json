@@ -24,6 +24,7 @@
     "gps_type": "none",
     "gps_baud_rate": 9600,
     "keyboard_type": "none",
+    "imu_type": "none",
     "excluded_catalogs": ["WDS"],
     "preload_ui": false,
     "starnudge_home": true,
