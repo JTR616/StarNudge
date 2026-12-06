@@ -156,11 +156,11 @@
       <div id="site-form" style="display:none">
         <label for="s-name">Name</label><input id="s-name" placeholder="Backyard">
         <div class="row">
-          <div style="flex:1"><label for="s-lat">Latitude</label><input id="s-lat" inputmode="decimal" placeholder="38.9"></div>
-          <div style="flex:1"><label for="s-lon">Longitude</label><input id="s-lon" inputmode="decimal" placeholder="-94.7"></div>
+          <div style="flex:1"><label for="s-lat">Latitude</label><input id="s-lat" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="38.9"></div>
+          <div style="flex:1"><label for="s-lon">Longitude</label><input id="s-lon" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="-94.7"></div>
         </div>
         <label for="s-alt">Altitude in meters (optional)</label><input id="s-alt" inputmode="decimal" placeholder="300">
-        <p class="note">West longitudes are negative. In your phone's maps app, press and hold your location to see both numbers.</p>
+        <p class="note">West longitudes are negative: type -94.7 or 94.7 W. In your phone's maps app, press and hold your location to see both numbers.</p>
         <button class="btn primary" id="s-save" style="margin-top:6px">Save site</button>
       </div>
       <p class="note warn" id="site-err"></p>
@@ -276,7 +276,24 @@
   $("chip-sky").onclick = function () { show("go"); };
 
   /* ---------- time ---------- */
-  function sendTime() { api("/sn/time", { epoch_ms: Date.now() }).catch(function () {}); }
+  var lastTimeSent = 0;
+  function sendTime() {
+    lastTimeSent = Date.now();
+    api("/sn/time", { epoch_ms: Date.now() }).catch(function () {});
+  }
+  /* "38.9", "-94.7", "94.7 W", "94,7w": a number with an optional compass
+     letter. The letter decides the sign, so "94.7 W" cannot be saved as east.
+     Anything else is NaN and the form says so. */
+  function parseCoord(text, plusLetter, minusLetter) {
+    var t = String(text || "").trim().toUpperCase().replace(",", ".");
+    var m = /^([+-]?\d+(?:\.\d*)?|[+-]?\.\d+)\s*°?\s*([A-Z]?)$/.exec(t);
+    if (!m) { return NaN; }
+    var v = parseFloat(m[1]);
+    if (m[2] === "") { return v; }
+    if (m[2] === minusLetter) { return -Math.abs(v); }
+    if (m[2] === plusLetter) { return Math.abs(v); }
+    return NaN;
+  }
 
   /* ---------- state poll ---------- */
   function schedulePoll(ms) {
@@ -302,6 +319,10 @@
 
   function render() {
     var s = state;
+    /* The device has no clock of its own and forgets the time whenever it
+       restarts. If it says it has none, hand it this phone's time again now
+       instead of waiting for the next page load. */
+    if (!offline && !s.time.set && Date.now() - lastTimeSent > 5000) { sendTime(); }
     $("chip-time").textContent = s.time.set ? "Time ✓" : "Time ?";
     $("chip-time").className = "chip " + (s.time.set ? "ok" : "warn");
     $("chip-site").textContent = s.site.set ? (s.site.name || "Site ✓") : "Set site";
@@ -493,7 +514,7 @@
   };
   $("s-save").onclick = function () {
     $("site-err").textContent = "";
-    var lat = parseFloat($("s-lat").value), lon = parseFloat($("s-lon").value);
+    var lat = parseCoord($("s-lat").value, "N", "S"), lon = parseCoord($("s-lon").value, "E", "W");
     if (isNaN(lat) || isNaN(lon)) { $("site-err").textContent = "Enter latitude and longitude as numbers, like 38.9 and -94.7."; return; }
     api("/sn/site", { name: $("s-name").value, lat: lat, lon: lon, alt: parseFloat($("s-alt").value) || 0 })
       .then(function () { loadSites(); schedulePoll(300); })
