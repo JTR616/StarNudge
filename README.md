@@ -13,7 +13,9 @@ GPL-3.0, the same as PiFinder (see [`LICENSE`](./LICENSE)).
 What StarNudge changes (branch `starnudge`):
 
 * **Phone page** at `http://starnudge.local/go` (also the front page): search,
-  "tonight's best", push-to arrows, focus, alignment, sites, clean shutdown.
+  "tonight's best", whole-catalog browsing (Messier, Caldwell, Herschel 400,
+  TAAS 200, bright stars) filtered to what is up now, push-to arrows, focus,
+  alignment, sites, clean shutdown.
   Code: `python/PiFinder/starnudge_web.py`, `python/views/starnudge.html`.
 * **No GPS, keypad or screen needed.** The phone supplies the time; the location
   is a saved site. PiFinder's own menus stay available on the Remote page.

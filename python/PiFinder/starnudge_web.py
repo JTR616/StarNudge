@@ -96,6 +96,16 @@ _PLANETS = [
 # Catalogs that make up the "Tonight's best" list.
 _SHOWPIECE_CATALOGS = ("M", "C", "Str")
 
+# Catalogs offered for browsing whole on the Find tab, in this order. The
+# very long ones (NGC, IC) are left to search.
+_BROWSE_CATALOGS = (
+    ("M", "Messier"),
+    ("C", "Caldwell"),
+    ("H", "Herschel 400"),
+    ("Ta2", "TAAS 200"),
+    ("Str", "Bright stars"),
+)
+
 _TONIGHT_MIN_ALT = 20.0
 # While the Sun is up (or nearly), nothing this close to it is ever offered
 # as a target: sweeping a telescope across the Sun blinds.
@@ -191,6 +201,7 @@ class ObjectFinder:
             excluded if excluded is not None else starnudge.excluded_catalogs()
         )
         self._showpieces: Optional[List[Dict]] = None
+        self._catalogs: Dict[str, List[Dict]] = {}
         self._lock = threading.Lock()
 
     @contextlib.contextmanager
@@ -340,6 +351,44 @@ class ObjectFinder:
 
         results = [records[oid] for oid in ordered_ids if oid in records]
         return results[:limit]
+
+    def browse_catalogs(self) -> List[Dict]:
+        """The catalogs that can be browsed whole, with their sizes."""
+        out = []
+        for code, name in _BROWSE_CATALOGS:
+            if code in self.excluded:
+                continue
+            count = len(self.catalog(code))
+            if count:
+                out.append({"code": code, "name": name, "count": count})
+        return out
+
+    def catalog(self, code: str) -> List[Dict]:
+        """Every object of one browsable catalog, in catalog order, titled
+        by that catalog ("M 31", not its NGC number). Loaded once each."""
+        wanted = {c.lower(): c for c, _ in _BROWSE_CATALOGS}.get(
+            str(code or "").strip().lower()
+        )
+        if wanted is None or wanted in self.excluded:
+            raise ValueError("Unknown catalog")
+        with self._lock:
+            if wanted not in self._catalogs:
+                with self._connect() as conn:
+                    rows = conn.execute(
+                        "SELECT object_id, sequence FROM catalog_objects "
+                        "WHERE catalog_code = ? ORDER BY sequence",
+                        (wanted,),
+                    ).fetchall()
+                    records = self._records_for(
+                        conn, [row["object_id"] for row in rows], prefer=wanted
+                    )
+                listing = []
+                for row in rows:
+                    record = records.get(row["object_id"])
+                    if record is not None:
+                        listing.append(dict(record, seq=int(row["sequence"])))
+                self._catalogs[wanted] = listing
+            return self._catalogs[wanted]
 
     def showpieces(self) -> List[Dict]:
         """Messier, Caldwell and named bright stars; loaded once."""
@@ -916,6 +965,56 @@ class StarNudgeWeb:
         visible.sort(key=brightness)
         return {"ready": True, "sun_up": sun is not None, "objects": visible[:60]}
 
+    def catalogs(self) -> List[Dict]:
+        return self.finder.browse_catalogs()
+
+    def catalog(self, code: str, up_only: bool = True, sort: str = "number") -> Dict:
+        """One whole catalog for browsing.
+
+        With the time and site known, each object carries its altitude now;
+        ``up_only`` keeps those above the horizon and ``low`` marks the ones
+        under 20 degrees. Without them nothing can be said about what is up,
+        so the whole list comes back in catalog order."""
+        listing = self.finder.catalog(code)
+        names = dict((c.lower(), (c, n)) for c, n in _BROWSE_CATALOGS)
+        proper_code, name = names[str(code).strip().lower()]
+        info = {"code": proper_code, "name": name, "total": len(listing)}
+        dt = self._now()
+        if dt is None or self._location() is None:
+            return {
+                "ready": False,
+                "catalog": info,
+                "up": None,
+                "sun_up": False,
+                "objects": [dict(record) for record in listing],
+            }
+
+        sun = self._sun_danger(dt)
+        objects = []
+        up_count = 0
+        for record in listing:
+            if self._near_sun(sun, record["ra"], record["dec"]):
+                continue
+            obj = self._with_altaz(record, dt, True)
+            alt = obj.get("alt")
+            is_up = alt is not None and alt > 0
+            up_count += is_up
+            if up_only and not is_up:
+                continue
+            obj["low"] = bool(is_up and alt is not None and alt < _TONIGHT_MIN_ALT)
+            objects.append(obj)
+        if sort == "alt":
+            objects.sort(
+                key=lambda o: -(o["alt"] if o.get("alt") is not None else -999)
+            )
+        return {
+            "ready": True,
+            "catalog": info,
+            "up": up_count,
+            "sun_up": sun is not None,
+            "objects": objects,
+        }
+
     # -- camera, focus, alignment -------------------------------------------- #
 
     def _frame(self):
@@ -1115,6 +1214,20 @@ def register_starnudge_routes(app, server_instance) -> StarNudgeWeb:
     @app.route("/sn/tonight")
     def sn_tonight():
         return _guard(lambda: web.tonight(request.args.get("group", "all")))
+
+    @app.route("/sn/catalogs")
+    def sn_catalogs():
+        return _guard(lambda: {"catalogs": web.catalogs()})
+
+    @app.route("/sn/catalog")
+    def sn_catalog():
+        return _guard(
+            lambda: web.catalog(
+                request.args.get("code", ""),
+                up_only=request.args.get("up", "1") != "0",
+                sort=request.args.get("sort", "number"),
+            )
+        )
 
     @app.route("/sn/target", methods=["POST"])
     def sn_target():

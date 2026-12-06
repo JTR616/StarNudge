@@ -661,3 +661,103 @@ def test_motion_sensor_is_off_by_default_until_its_mounting_is_confirmed(
 ):
     monkeypatch.setattr(config.utils, "data_dir", tmp_path)
     assert config.Config().get_option("imu_type") == "none"
+
+
+# --------------------------------------------------------------------------- #
+# Browsing a whole catalog
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.unit
+def test_browsable_catalogs_are_listed_with_their_sizes(sn):
+    catalogs = sn.client.get("/sn/catalogs").get_json()["catalogs"]
+    by_code = {c["code"]: c for c in catalogs}
+    assert by_code["M"] == {"code": "M", "name": "Messier", "count": 110}
+    assert by_code["C"]["count"] == 109
+    assert by_code["H"]["name"] == "Herschel 400"
+    # Long catalogs are left to search; the trimmed one is never offered
+    assert "NGC" not in by_code and "WDS" not in by_code
+
+
+@pytest.mark.unit
+def test_a_catalog_lists_every_object_in_order_titled_by_that_catalog(sn):
+    """No time or site yet: nothing can be called "up", so the whole list
+    comes back even though up-only is the default."""
+    data = sn.client.get("/sn/catalog?code=M").get_json()
+    assert data["ready"] is False
+    assert data["catalog"] == {"code": "M", "name": "Messier", "total": 110}
+    titles = [o["title"] for o in data["objects"]]
+    assert titles == [f"M {n}" for n in range(1, 111)]
+    m31 = data["objects"][30]
+    assert m31["name"] == "Andromeda Galaxy" and m31["key"].startswith("o:")
+
+
+@pytest.mark.unit
+def test_catalog_code_is_case_insensitive_and_unknown_ones_are_refused(sn):
+    assert sn.client.get("/sn/catalog?code=m").get_json()["catalog"]["code"] == "M"
+    for bad in ("NGC", "WDS", "", "'; drop table objects;--"):
+        response = sn.client.get("/sn/catalog", query_string={"code": bad})
+        assert response.status_code == 400, bad
+
+
+@pytest.mark.unit
+def test_up_now_only_is_the_default_and_hides_what_is_below_the_horizon(sn):
+    located(sn)
+    data = sn.client.get("/sn/catalog?code=M").get_json()
+    assert data["ready"] is True
+    assert 0 < len(data["objects"]) < 110
+    assert all(o["alt"] > 0 for o in data["objects"])
+    assert data["up"] == len(data["objects"])
+    # Still in catalog order
+    numbers = [o["seq"] for o in data["objects"]]
+    assert numbers == sorted(numbers)
+    # Low objects are marked, not hidden
+    for o in data["objects"]:
+        assert o["low"] == (o["alt"] < 20)
+
+
+@pytest.mark.unit
+def test_up_now_off_returns_the_whole_catalog_with_the_count_that_is_up(sn):
+    located(sn)
+    up_only = sn.client.get("/sn/catalog?code=M&up=1").get_json()
+    everything = sn.client.get("/sn/catalog?code=M&up=0").get_json()
+    assert len(everything["objects"]) == 110
+    assert everything["up"] == len(up_only["objects"])
+    below = [o for o in everything["objects"] if o["alt"] <= 0]
+    assert below and all(o["low"] is False for o in below)
+
+
+@pytest.mark.unit
+def test_catalog_can_be_sorted_highest_first(sn):
+    located(sn)
+    data = sn.client.get("/sn/catalog?code=C&sort=alt").get_json()
+    altitudes = [o["alt"] for o in data["objects"]]
+    assert altitudes == sorted(altitudes, reverse=True)
+
+
+@pytest.mark.unit
+def test_a_catalog_object_can_be_set_as_the_target(sn):
+    located(sn)
+    obj = sn.client.get("/sn/catalog?code=M&up=0").get_json()["objects"][12]
+    assert obj["title"] == "M 13"
+    target = sn.client.post("/sn/target", json={"key": obj["key"]}).get_json()
+    assert target["target"]["ra"] == pytest.approx(obj["ra"])
+
+
+@pytest.mark.unit
+def test_bright_stars_are_listed_by_name(sn):
+    data = sn.client.get("/sn/catalog?code=Str").get_json()
+    titles = {o["title"] for o in data["objects"]}
+    assert {"Vega", "Sirius"} <= titles
+
+
+@pytest.mark.unit
+def test_catalog_hides_objects_near_the_sun_in_daylight(sn):
+    located(sn, when=NOON)
+    data = sn.client.get("/sn/catalog?code=M&up=0").get_json()
+    assert data["sun_up"] is True
+    sun = sn.web._sun
+    for o in data["objects"]:
+        sep = starnudge_web.angular_separation(sun["ra"], sun["dec"], o["ra"], o["dec"])
+        assert sep >= 30
+    assert len(data["objects"]) < 110

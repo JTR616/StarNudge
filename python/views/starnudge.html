@@ -43,6 +43,12 @@
   .filters { display: flex; gap: 6px; overflow-x: auto; padding: 12px 0 6px; }
   .filters button { flex: none; }
   .filters button.on { color: var(--bright); border-color: var(--bright); }
+  .filters.wrap { flex-wrap: wrap; overflow: visible; padding-top: 0; }
+  #catalogs .chip, #cat-sort .chip, #cat-back { font-size: 14px; padding: 7px 12px; }
+  #cat-title { font-size: 24px; font-weight: 700; color: var(--bright); line-height: 1.1; }
+  #cat-count { margin: 2px 0 0; font-size: 13px; }
+  #cat-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 8px; }
+  #cat-bar .filters { padding: 0; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .1em; color: var(--dim);
     margin: 20px 0 8px; font-weight: 600; }
   h2:first-child { margin-top: 0; }
@@ -118,6 +124,23 @@
       <button class="chip" data-g="clusters">Clusters</button>
       <button class="chip" data-g="nebulae">Nebulae</button>
       <button class="chip" data-g="stars">Stars</button>
+    </div>
+    <div id="cat-home" style="display:none">
+      <h2 style="margin-top:12px">Browse a catalog</h2>
+      <div class="filters wrap" id="catalogs"></div>
+    </div>
+    <div id="cat-view" style="display:none">
+      <div class="row" style="align-items:center;gap:10px">
+        <button class="chip ok" id="cat-back">&lsaquo; Find</button>
+        <div style="flex:1;min-width:0"><div id="cat-title"></div><div class="note" id="cat-count"></div></div>
+      </div>
+      <div id="cat-bar">
+        <label class="toggle"><input type="checkbox" id="cat-up" checked> Up now only</label>
+        <div class="filters" id="cat-sort">
+          <button class="chip on" data-s="number">By number</button>
+          <button class="chip" data-s="alt">Highest first</button>
+        </div>
+      </div>
     </div>
     <p class="note" id="find-note"></p>
     <ul class="list" id="results"></ul>
@@ -265,7 +288,7 @@
     });
     if (name !== "setup") { stopFocus(); stopAlign(); }
     if (name === "setup") { loadSites(); }
-    if (name === "find" && !$("q").value) { loadTonight(); }
+    if (name === "find") { refreshFind(); }
     schedulePoll(0);
   }
   document.addEventListener("click", function (e) {
@@ -359,7 +382,7 @@
     if (meta) { bits.push(esc(meta)); }
     var alt = "";
     if (o.alt !== null && o.alt !== undefined) {
-      alt = o.alt < 0 ? "below<br>horizon" : Math.round(o.alt) + "° up";
+      alt = o.alt <= 0 ? "below<br>horizon" : Math.round(o.alt) + (o.low ? "° · low" : "° up");
     }
     var down = (o.alt !== null && o.alt !== undefined && o.alt < 0) ? " class=\"down\"" : "";
     return "<li data-key=\"" + esc(o.key) + "\"" + down + "><div class=\"t\"><b>" + esc(o.title) +
@@ -369,9 +392,65 @@
     $("results").innerHTML = objects.map(rowHtml).join("");
     $("find-note").textContent = objects.length ? "" : emptyText;
   }
+  /* Browsing one whole catalog replaces the search box and tonight's list
+     until the back button is pressed. */
+  var catalog = null, catSort = "number";
+  function loadCatalogs() {
+    api("/sn/catalogs").then(function (r) {
+      $("catalogs").innerHTML = r.catalogs.map(function (c) {
+        return "<button class=\"chip\" data-c=\"" + esc(c.code) + "\">" + esc(c.name) + (c.name.indexOf(String(c.count)) >= 0 ? "" : " · " + c.count) + "</button>";
+      }).join("");
+      $("cat-home").style.display = (r.catalogs.length && !catalog) ? "block" : "none";
+    }).catch(function () {});
+  }
+  function showCatalogMode(on) {
+    $("q").style.display = on ? "none" : "";
+    $("filters").style.display = on ? "none" : "";
+    $("cat-home").style.display = (!on && $("catalogs").children.length) ? "block" : "none";
+    $("cat-view").style.display = on ? "block" : "none";
+  }
+  function loadCatalog() {
+    var code = catalog; if (!code) { return; }
+    var upOnly = $("cat-up").checked;
+    api("/sn/catalog?code=" + encodeURIComponent(code) + "&up=" + (upOnly ? "1" : "0") + "&sort=" + catSort).then(function (r) {
+      if (catalog !== code) { return; }
+      $("cat-title").textContent = r.catalog.name;
+      var total = r.catalog.total, shown = r.objects.length;
+      if (!r.ready) {
+        $("cat-count").textContent = total + " objects";
+        fill(r.objects, "This catalog is empty.");
+        $("find-note").textContent = "Set your observing site on the Setup tab to see what is up now. This is the whole list.";
+        return;
+      }
+      $("cat-count").textContent = upOnly ? "Showing " + shown + " of " + total + " · up now"
+        : total + " objects · " + r.up + " up now";
+      fill(r.objects, upOnly ? "Nothing in this catalog is above the horizon right now. Untick Up now only to see the whole list."
+        : "This catalog is empty.");
+      if (r.sun_up) {
+        $("find-note").textContent = "The Sun is up. Objects near it are hidden. Never point a telescope near the Sun.";
+      }
+    }).catch(function (err) { $("find-note").textContent = err.message; });
+  }
+  function refreshFind() { if (catalog) { loadCatalog(); } else if (!$("q").value) { loadTonight(); } }
+  $("catalogs").addEventListener("click", function (e) {
+    var b = e.target.closest("button"); if (!b) { return; }
+    catalog = b.dataset.c; $("q").value = "";
+    $("cat-title").textContent = b.textContent.split(" · ")[0]; $("cat-count").textContent = "";
+    $("results").innerHTML = ""; $("find-note").textContent = "";
+    showCatalogMode(true); loadCatalog();
+    document.querySelector("main").scrollTop = 0;
+  });
+  $("cat-back").onclick = function () { catalog = null; showCatalogMode(false); $("results").innerHTML = ""; loadTonight(); };
+  $("cat-up").onchange = loadCatalog;
+  $("cat-sort").addEventListener("click", function (e) {
+    var b = e.target.closest("button"); if (!b) { return; }
+    catSort = b.dataset.s;
+    document.querySelectorAll("#cat-sort button").forEach(function (x) { x.classList.toggle("on", x === b); });
+    loadCatalog();
+  });
   function loadTonight() {
     api("/sn/tonight?group=" + group).then(function (r) {
-      if ($("q").value) { return; }
+      if ($("q").value || catalog) { return; }
       if (!r.ready) {
         fill([], "Set your observing site on the Setup tab to see what is up tonight. Search works without it.");
       } else {
@@ -628,7 +707,8 @@
   /* ---------- start ---------- */
   sendTime();
   setInterval(sendTime, 600000);
-  setInterval(function () { if (tab === "find" && !$("q").value && !document.hidden) { loadTonight(); } }, 60000);
+  setInterval(function () { if (tab === "find" && !document.hidden) { refreshFind(); } }, 60000);
+  loadCatalogs();
   poll();
   setTimeout(loadTonight, 600);
 })();
