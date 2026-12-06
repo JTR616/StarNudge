@@ -92,6 +92,14 @@ then
     touch /home/pifinder/PiFinder_data/migrations/starnudge_1
 fi
 
+# starnudge_2
+# WPA2 password on the device's own Wi-Fi network
+if ! [ -f "/home/pifinder/PiFinder_data/migrations/starnudge_2" ]
+then
+    source /home/pifinder/PiFinder/migration_source/starnudge_2.sh
+    touch /home/pifinder/PiFinder_data/migrations/starnudge_2
+fi
+
 # DONE
 echo "Post Update Complete"
 

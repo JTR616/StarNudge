@@ -20,7 +20,8 @@ What StarNudge changes (branch `starnudge`):
 * **Fits a 1 GB Raspberry Pi 4.** The 131,000-entry WDS double-star catalog is
   not loaded, rarely used screens load on demand, and compressed RAM swap
   (zram) is enabled.
-* **Wi-Fi network `StarNudgeAP`, network name `starnudge`.**
+* **Wi-Fi network `StarNudgeAP`** (WPA2, password `starnudge`; change it in
+  `/etc/hostapd/hostapd.conf`), **network name `starnudge`.**
 
 All of it is switched by options in `default_config.json` (`gps_type`,
 `keyboard_type`, `excluded_catalogs`, `preload_ui`, `starnudge_home`).

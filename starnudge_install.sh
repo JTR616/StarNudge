@@ -44,5 +44,6 @@ source /home/pifinder/PiFinder/pifinder_post_update.sh
 
 echo
 echo "StarNudge is installed. Restart to finish:  sudo reboot"
-echo "After the restart the Wi-Fi network is StarNudgeAP and the page is"
+echo "After the restart the Wi-Fi network is StarNudgeAP (password: starnudge)"
+echo "and the page is"
 echo "http://starnudge.local (or http://10.10.10.1 on its own Wi-Fi)."
