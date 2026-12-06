@@ -121,9 +121,11 @@ def _first_mag(mag_json: Optional[str]) -> Optional[float]:
         data = json.loads(mag_json)
     except (TypeError, ValueError):
         return None
-    value = data.get("filter_mag") if isinstance(data, dict) else None
+    raw = data.get("filter_mag") if isinstance(data, dict) else None
+    if raw is None:
+        return None
     try:
-        value = float(value)
+        value = float(raw)
     except (TypeError, ValueError):
         return None
     if math.isnan(value) or value > 30:
