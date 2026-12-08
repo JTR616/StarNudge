@@ -17,6 +17,13 @@ What StarNudge changes (branch `starnudge`):
   TAAS 200, bright stars) filtered to what is up now, push-to arrows, focus,
   alignment, sites, clean shutdown.
   Code: `python/PiFinder/starnudge_web.py`, `python/views/starnudge.html`.
+* **Star chart on the phone** (Chart tab): the sky as it looks from where you
+  stand, with constellation figures, the showpiece objects and planets, the
+  target, and a cross-hair that follows the telescope. Drag and pinch to look
+  around; tap an object to make it the target. The align view lays the same
+  figures and star names over the live camera picture. The browser does the
+  drawing; the device sends the sky once (`astro_data/starnudge_sky.json.gz`,
+  built by `python -m PiFinder.starnudge_chart`).
 * **No GPS, keypad or screen needed.** The phone supplies the time; the location
   is a saved site. PiFinder's own menus stay available on the Remote page.
 * **Fits a 1 GB Raspberry Pi 4.** The 131,000-entry WDS double-star catalog is

@@ -109,6 +109,21 @@
   a { color: var(--text); }
   .links a { display: block; padding: 10px 0; border-bottom: 1px solid var(--line); text-decoration: none; }
   .toggle { display: flex; align-items: center; gap: 10px; margin: 10px 0; font-size: 15px; }
+  /* star chart */
+  #chart-wrap { position: relative; }
+  #chart { display: block; width: 100%; touch-action: none; border: 1px solid var(--line); border-radius: 12px; background: #000; }
+  #chart-tools { position: absolute; right: 8px; top: 8px; display: flex; flex-direction: column; gap: 8px; }
+  #chart-tools button { width: 46px; height: 46px; border-radius: 12px; border: 1px solid var(--dim); background: rgba(20, 3, 3, .85);
+    color: var(--bright); font-size: 24px; font-weight: 700; line-height: 1; }
+  #chart-follow { position: absolute; left: 8px; top: 8px; border-radius: 999px; border: 1px solid var(--dim); background: rgba(20, 3, 3, .85);
+    color: var(--text); font-size: 14px; padding: 9px 14px; }
+  #chart-follow.on { color: var(--bright); border-color: var(--bright); }
+  #chart-info { position: absolute; left: 8px; right: 8px; bottom: 8px; background: rgba(20, 3, 3, .94); border: 1px solid var(--dim);
+    border-radius: 12px; padding: 10px 12px; }
+  #chart-info .t { font-weight: 700; color: var(--bright); }
+  #chart-info .row { margin-top: 8px; }
+  #chart-note { margin: 8px 2px 0; min-height: 20px; }
+  .cam canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; }
   .toggle input { -webkit-appearance: none; appearance: none; width: 26px; height: 26px; flex: none; padding: 0;
     border: 2px solid var(--dim); border-radius: 6px; background: var(--bg); }
   .toggle input:checked { background: var(--text); border-color: var(--text); }
@@ -198,6 +213,26 @@
   </section>
 
   <!-- SETUP -->
+  <section id="tab-chart">
+    <div id="chart-wrap">
+      <canvas id="chart"></canvas>
+      <button id="chart-follow" class="on">Following scope</button>
+      <div id="chart-tools">
+        <button id="chart-in" aria-label="Zoom in">+</button>
+        <button id="chart-out" aria-label="Zoom out">&minus;</button>
+      </div>
+      <div id="chart-info" style="display:none">
+        <div class="t" id="chart-info-title"></div>
+        <div class="note" id="chart-info-text" style="margin:2px 0 0"></div>
+        <div class="row">
+          <button class="btn primary" id="chart-go">Set as target</button>
+          <button class="btn" id="chart-close">Close</button>
+        </div>
+      </div>
+    </div>
+    <p class="note" id="chart-note"></p>
+  </section>
+
   <section id="tab-setup">
     <h2>Time and site</h2>
     <div class="panel">
@@ -235,8 +270,10 @@
       <button class="btn" id="align-toggle">Start align view</button>
       <div id="align-ui" style="display:none">
         <div class="toggle"><input type="checkbox" id="day"><span>Daylight picture (turn off at night)</span></div>
+        <div class="toggle"><input type="checkbox" id="sky-lines" checked><span>Show constellation lines and star names</span></div>
         <div class="cam" id="align-cam">
           <img id="align-img" alt="">
+          <canvas id="align-sky"></canvas>
           <div class="mark" id="mark-old"></div>
           <div class="mark new" id="mark-new"></div>
         </div>
@@ -278,6 +315,7 @@
 <nav>
   <button data-tab="find" class="on">Find</button>
   <button data-tab="go">Go</button>
+  <button data-tab="chart">Chart</button>
   <button data-tab="setup">Setup</button>
 </nav>
 
@@ -319,7 +357,7 @@
   /* ---------- tabs ---------- */
   function show(name) {
     tab = name;
-    ["find", "go", "setup"].forEach(function (t) {
+    ["find", "go", "chart", "setup"].forEach(function (t) {
       $("tab-" + t).classList.toggle("on", t === name);
     });
     document.querySelectorAll("nav button").forEach(function (b) {
@@ -328,6 +366,7 @@
     if (name !== "setup") { stopFocus(); stopAlign(); }
     if (name === "setup") { loadSites(); loadSensor(); }
     if (name === "find") { refreshFind(); }
+    if (name === "chart") { chart.open(); }
     schedulePoll(0);
   }
   document.addEventListener("click", function (e) {
@@ -372,7 +411,7 @@
       if (failedPolls >= 2) { offline = true; if (state) { render(); } }
       $("chip-sky").textContent = "No connection"; $("chip-sky").className = "chip warn";
     }).then(function () {
-      schedulePoll(document.hidden ? 5000 : (tab === "go" ? 400 : 1500));
+      schedulePoll(document.hidden ? 5000 : (tab === "go" || tab === "chart" ? 400 : (alignOn ? 700 : 1500)));
     });
   }
   document.addEventListener("visibilitychange", function () {
@@ -411,6 +450,8 @@
     }
     renderGo();
     renderMarks();
+    chart.onState();
+    drawAlignSky();
   }
 
   /* ---------- find ---------- */
@@ -822,7 +863,7 @@
   };
   $("align-toggle").onclick = function () {
     if (alignOn) { stopAlign(); return; }
-    stopFocus(); alignOn = true; $("align-ui").style.display = "block";
+    stopFocus(); alignOn = true; $("align-ui").style.display = "block"; chart.loadForAlign();
     $("align-toggle").textContent = "Stop align view"; camLoop();
   };
   function setDay(on) {
@@ -866,6 +907,449 @@
       navigator.sendBeacon("/sn/camera/mode", new Blob([JSON.stringify({ mode: "night" })], { type: "application/json" }));
     }
   });
+
+  /* ---------- star chart ---------- */
+  /* Drawn here on the phone, so dragging stays smooth and the device does no
+     drawing. The device sends the sky once (stars, names, constellation
+     figures); after that the chart only needs the page's usual state: the
+     time, the site, where the telescope points and what the target is.
+
+     Up on the chart is up in the sky (zenith up, horizon down), east to the
+     right when facing north, as the sky looks from where you stand. */
+  var chart = (function () {
+    var RAD = Math.PI / 180;
+    var cv = $("chart"), ctx = cv.getContext("2d");
+    var W = 0, H = 0;                       // canvas size in CSS pixels
+    var view = { az: 180 * RAD, alt: 40 * RAD, fov: 60 };   // fov: degrees across the width
+    var follow = true, sky = null, things = null, loading = false, thingsAt = 0;
+    var clock = null;                       // { utc: ms from the device, at: ms on this phone }
+    var hits = [], picked = null, frame = 0;
+    var COL = { bright: "#ff5a4d", text: "#e03a2f", dim: "#7a1c1c", line: "#3a0a0a" };
+
+    function vec(raDeg, decDeg) {
+      var r = raDeg * RAD, d = decDeg * RAD, c = Math.cos(d);
+      return [c * Math.cos(r), c * Math.sin(r), Math.sin(d)];
+    }
+    function unpack(data) {
+      var n = data.stars.length / 3, i, v;
+      var out = { n: n, x: new Float32Array(n), y: new Float32Array(n), z: new Float32Array(n), mag: new Float32Array(n),
+                  names: [], figures: [] };
+      for (i = 0; i < n; i++) {
+        v = vec(data.stars[3 * i] / 1000, data.stars[3 * i + 1] / 1000);
+        out.x[i] = v[0]; out.y[i] = v[1]; out.z[i] = v[2]; out.mag[i] = data.stars[3 * i + 2] / 10;
+      }
+      data.names.forEach(function (pair) { out.names.push({ i: pair[0], name: pair[1] }); });
+      data.figures.forEach(function (f) {
+        var ends = [];
+        for (i = 0; i < f.seg.length; i += 2) { ends.push(vec(f.seg[i] / 1000, f.seg[i + 1] / 1000)); }
+        out.figures.push({ name: f.n, at: vec(f.at[0] / 1000, f.at[1] / 1000), ends: ends });
+      });
+      return out;
+    }
+    function load() {
+      if (sky || loading) { return; }
+      loading = true;
+      fetch("/sn/chart/sky?v=1").then(function (r) { if (!r.ok) { throw new Error("no chart data"); } return r.json(); })
+        .then(function (data) { sky = unpack(data); loading = false; draw(); drawAlignSky(); })
+        .catch(function () { loading = false; $("chart-note").textContent = "The star chart could not be loaded. Check the connection and open this tab again."; });
+    }
+    function loadThings() {
+      if (Date.now() - thingsAt < 300000) { return; }
+      thingsAt = Date.now();
+      api("/sn/chart/objects").then(function (r) {
+        var list = [];
+        r.planets.forEach(function (o) { o.planet = true; o.v = vec(o.ra, o.dec); list.push(o); });
+        r.objects.forEach(function (o) { o.v = vec(o.ra, o.dec); list.push(o); });
+        things = { list: list, sun: r.sun ? { v: vec(r.sun.ra, r.sun.dec), keep: r.sun.keep_out } : null };
+        draw(); drawAlignSky();
+      }).catch(function () { thingsAt = 0; });
+    }
+
+    /* --- where things are --- */
+    function sidereal() {
+      /* Local sidereal time in radians, or null without a time and a site */
+      if (!clock || !state || !state.site.set) { return null; }
+      var now = clock.utc + (Date.now() - clock.at);
+      var days = now / 86400000 + 2440587.5 - 2451545.0;
+      var gmst = 280.46061837 + 360.98564736629 * days;
+      return (((gmst + state.site.lon) % 360) + 360) % 360 * RAD;
+    }
+    function horizonRows(lst) {
+      /* Rows that turn an equatorial vector into north, east, up */
+      var lat = state.site.lat * RAD, sl = Math.sin(lst), cl = Math.cos(lst), sp = Math.sin(lat), cp = Math.cos(lat);
+      return [[-sp * cl, -sp * sl, cp], [-sl, cl, 0], [cp * cl, cp * sl, sp]];
+    }
+    function viewRows() {
+      /* Rows that turn north, east, up into right, up, forward on the screen */
+      var sa = Math.sin(view.alt), ca = Math.cos(view.alt), sz = Math.sin(view.az), cz = Math.cos(view.az);
+      return [[-sz, cz, 0], [-sa * cz, -sa * sz, ca], [ca * cz, ca * sz, sa]];
+    }
+    function times(a, b) {
+      var m = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], i, j;
+      for (i = 0; i < 3; i++) { for (j = 0; j < 3; j++) { m[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j]; } }
+      return m;
+    }
+    function scale() { return (W / 2) / (2 * Math.tan(view.fov * RAD / 4)); }
+    function put(m, v, s) {
+      /* Stereographic: screen position of a vector, or null if it is behind */
+      var z = m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2];
+      if (z < -0.55) { return null; }
+      var k = 2 / (1 + z) * s;
+      return [W / 2 + k * (m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2]),
+              H / 2 - k * (m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2])];
+    }
+    function altaz(hz, v) {
+      var n = hz[0][0] * v[0] + hz[0][1] * v[1] + hz[0][2] * v[2];
+      var e = hz[1][0] * v[0] + hz[1][1] * v[1] + hz[1][2] * v[2];
+      var u = hz[2][0] * v[0] + hz[2][1] * v[1] + hz[2][2] * v[2];
+      return { alt: Math.asin(Math.max(-1, Math.min(1, u))), az: Math.atan2(e, n) };
+    }
+    function scopeVec() {
+      if (!state || state.solve.ra === null || state.solve.ra === undefined) { return null; }
+      return vec(state.solve.ra, state.solve.dec);
+    }
+    function onScreen(p, pad) { return p && p[0] > -pad && p[0] < W + pad && p[1] > -pad && p[1] < H + pad; }
+    function magLimit() { return Math.max(4.4, Math.min(7.0, 7.4 - 0.75 * Math.log(view.fov / 8) / Math.LN2)); }
+
+    /* --- drawing --- */
+    function size() {
+      var main = document.querySelector("main"), dpr = window.devicePixelRatio || 1;
+      var w = Math.floor(cv.clientWidth), h = Math.floor(Math.max(260, main.clientHeight - 28 - 34));
+      if (w === W && h === H && cv.width === Math.round(w * dpr)) { return; }
+      W = w; H = h; cv.style.height = h + "px"; cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    }
+    function label(text, x, y, colour, px, align) {
+      ctx.font = (px || 12) + "px -apple-system, system-ui, sans-serif"; ctx.fillStyle = colour; ctx.textAlign = align || "left";
+      ctx.fillText(text, x, y);
+    }
+    /* Names are collected, then drawn most important first; one that would
+       land on top of another already drawn is left out. */
+    var wanted = [];
+    function name(text, x, y, colour, px, align, rank) {
+      wanted.push({ text: text, x: x, y: y, colour: colour, px: px || 12, align: align || "left", rank: rank });
+    }
+    function drawNames() {
+      var placed = [];
+      wanted.sort(function (a, b) { return a.rank - b.rank; });
+      wanted.forEach(function (n) {
+        ctx.font = n.px + "px -apple-system, system-ui, sans-serif";
+        var w = ctx.measureText(n.text).width, left = n.align === "center" ? n.x - w / 2 : n.x;
+        var box = [left - 2, n.y - n.px, left + w + 2, n.y + 3];
+        for (var i = 0; i < placed.length; i++) {
+          var o = placed[i];
+          if (box[0] < o[2] && box[2] > o[0] && box[1] < o[3] && box[3] > o[1]) { return; }
+        }
+        placed.push(box); label(n.text, n.x, n.y, n.colour, n.px, n.align);
+      });
+      wanted = [];
+    }
+    function ring(p, r, colour, width, dash) {
+      ctx.beginPath(); ctx.setLineDash(dash || []); ctx.arc(p[0], p[1], r, 0, 2 * Math.PI);
+      ctx.strokeStyle = colour; ctx.lineWidth = width || 1.5; ctx.stroke(); ctx.setLineDash([]);
+    }
+    function draw() {
+      if (tab !== "chart") { return; }
+      size();
+      var dpr = window.devicePixelRatio || 1;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+      hits = []; frame += 1;
+      var lst = sidereal(), note = $("chart-note");
+      if (lst === null) {
+        label("Set the time and site on the Setup tab", W / 2, H / 2 - 8, COL.text, 15, "center");
+        label("to see the sky from where you are.", W / 2, H / 2 + 14, COL.text, 15, "center");
+        note.textContent = ""; return;
+      }
+      if (!sky) { label("Loading the sky", W / 2, H / 2, COL.dim, 15, "center"); return; }
+      var hz = horizonRows(lst), scope = scopeVec();
+      var status = state.solve.status, live = !offline && (status === "locked" || status === "tracking");
+      if (follow && scope) {
+        var at = altaz(hz, scope); view.az = at.az; view.alt = Math.max(-0.2, Math.min(89 * RAD, at.alt));
+      }
+      var vr = viewRows(), m = times(vr, hz), s = scale(), i, p, q;
+
+      /* horizon and compass points */
+      ctx.beginPath(); var started = false;
+      for (i = 0; i <= 360; i += 3) {
+        p = put(vr, [Math.cos(i * RAD), Math.sin(i * RAD), 0], s);
+        if (!p) { started = false; continue; }
+        if (started) { ctx.lineTo(p[0], p[1]); } else { ctx.moveTo(p[0], p[1]); started = true; }
+      }
+      ctx.strokeStyle = COL.dim; ctx.lineWidth = 1.5; ctx.stroke();
+      ["N", "NE", "E", "SE", "S", "SW", "W", "NW"].forEach(function (name, k) {
+        p = put(vr, [Math.cos(k * 45 * RAD), Math.sin(k * 45 * RAD), 0], s);
+        if (onScreen(p, 0)) { label(name, p[0], p[1] + 16, COL.text, name.length === 1 ? 15 : 12, "center"); }
+      });
+
+      /* constellation figures; the parts under the horizon are drawn faint */
+      var up = hz[2], sunk = [];
+      function height(v) { return up[0] * v[0] + up[1] * v[1] + up[2] * v[2]; }
+      ctx.beginPath();
+      sky.figures.forEach(function (f) {
+        for (i = 0; i < f.ends.length; i += 2) {
+          p = put(m, f.ends[i], s); q = put(m, f.ends[i + 1], s);
+          if (!(p && q && (onScreen(p, 40) || onScreen(q, 40)))) { continue; }
+          if (height(f.ends[i]) < 0 && height(f.ends[i + 1]) < 0) { sunk.push(p, q); continue; }
+          ctx.moveTo(p[0], p[1]); ctx.lineTo(q[0], q[1]);
+        }
+      });
+      ctx.strokeStyle = COL.dim; ctx.lineWidth = 1; ctx.stroke();
+      ctx.beginPath();
+      for (i = 0; i < sunk.length; i += 2) { ctx.moveTo(sunk[i][0], sunk[i][1]); ctx.lineTo(sunk[i + 1][0], sunk[i + 1][1]); }
+      ctx.strokeStyle = COL.line; ctx.stroke();
+
+      /* stars: brightest first in the data, so stop at the limit for this zoom */
+      var limit = magLimit(), x, y, z, k, r, below = [];
+      ctx.beginPath();
+      for (i = 0; i < sky.n && sky.mag[i] <= limit; i++) {
+        x = sky.x[i]; y = sky.y[i]; z = sky.z[i];
+        var f3 = m[2][0] * x + m[2][1] * y + m[2][2] * z;
+        if (f3 < -0.55) { continue; }
+        k = 2 / (1 + f3) * s;
+        var sx = W / 2 + k * (m[0][0] * x + m[0][1] * y + m[0][2] * z);
+        if (sx < -4 || sx > W + 4) { continue; }
+        var sy = H / 2 - k * (m[1][0] * x + m[1][1] * y + m[1][2] * z);
+        if (sy < -4 || sy > H + 4) { continue; }
+        r = Math.max(0.7, Math.min(5.5, 0.7 + (limit - sky.mag[i]) * 0.55));
+        if (up[0] * x + up[1] * y + up[2] * z < 0) { below.push(sx, sy, r); continue; }
+        ctx.moveTo(sx + r, sy); ctx.arc(sx, sy, r, 0, 2 * Math.PI);
+      }
+      ctx.fillStyle = COL.bright; ctx.fill();
+      ctx.beginPath();     /* under the horizon: there, but not to be seen tonight */
+      for (i = 0; i < below.length; i += 3) { ctx.moveTo(below[i] + below[i + 2], below[i + 1]); ctx.arc(below[i], below[i + 1], below[i + 2], 0, 2 * Math.PI); }
+      ctx.fillStyle = COL.line; ctx.fill();
+
+      /* names: only for what is above the horizon */
+      if (view.fov >= 22) {
+        sky.figures.forEach(function (f) {
+          p = put(m, f.at, s);
+          if (onScreen(p, 0) && height(f.at) > 0) { name(f.name.toUpperCase(), p[0], p[1], COL.dim, 11, "center", 60); }
+        });
+      }
+      var nameLimit = view.fov > 70 ? 1.6 : (view.fov > 35 ? 2.6 : (view.fov > 15 ? 3.6 : 4.6));
+      sky.names.forEach(function (n) {
+        var mag = sky.mag[n.i], v = [sky.x[n.i], sky.y[n.i], sky.z[n.i]];
+        if (mag > nameLimit || height(v) < 0) { return; }
+        p = put(m, v, s);
+        if (onScreen(p, 0)) { name(n.name, p[0] + 8, p[1] + 4, COL.text, 12, "left", mag < 1.6 ? 20 : 40 + mag); }
+      });
+
+      /* showpiece objects and planets */
+      var target = state.target && state.target.ra !== null && state.target.ra !== undefined ? state.target : null;
+      if (things) {
+        var objLimit = view.fov > 75 ? 5.0 : (view.fov > 45 ? 7.0 : 99), named = view.fov <= 45;
+        things.list.forEach(function (o) {
+          if (!o.planet && (o.mag === null || o.mag === undefined ? objLimit < 99 : o.mag > objLimit)) { return; }
+          if (height(o.v) < 0) { return; }      /* set, or not yet risen */
+          p = put(m, o.v, s);
+          if (!onScreen(p, 0)) { return; }
+          hits.push({ x: p[0], y: p[1], o: o });
+          var isTarget = target && target.key === o.key;
+          if (o.planet) {
+            ctx.beginPath(); ctx.arc(p[0], p[1], 4.5, 0, 2 * Math.PI); ctx.fillStyle = COL.bright; ctx.fill();
+            ring(p, 7.5, COL.bright, 1);
+            if (!isTarget) { name(o.title, p[0] + 11, p[1] + 4, COL.bright, 13, "left", 10); }
+          } else {
+            ring(p, 5, COL.text, 1.3);
+            if (!isTarget && (named || (o.mag !== null && o.mag <= 5))) {
+              name(o.title, p[0] + 8, p[1] - 6, COL.text, 11, "left", 30 + (o.mag === null || o.mag === undefined ? 12 : o.mag) / 2);
+            }
+          }
+        });
+        if (things.sun) {
+          p = put(m, things.sun.v, s);
+          if (p) {
+            ring(p, 2 * s * Math.tan(things.sun.keep * RAD / 2), COL.bright, 2, [8, 6]);
+            if (onScreen(p, 0)) { name("SUN: keep away", p[0], p[1] + 4, COL.bright, 14, "center", 0); }
+          }
+        }
+      }
+
+      /* the target, and the way to it */
+      var tp = target ? put(m, vec(target.ra, target.dec), s) : null, sp = scope ? put(m, scope, s) : null;
+      if (tp && sp && live) {
+        ctx.beginPath(); ctx.setLineDash([3, 5]); ctx.moveTo(sp[0], sp[1]); ctx.lineTo(tp[0], tp[1]);
+        ctx.strokeStyle = COL.text; ctx.lineWidth = 1; ctx.stroke(); ctx.setLineDash([]);
+      }
+      if (tp && onScreen(tp, 20)) {
+        ctx.beginPath(); ctx.moveTo(tp[0], tp[1] - 11); ctx.lineTo(tp[0] + 11, tp[1]); ctx.lineTo(tp[0], tp[1] + 11); ctx.lineTo(tp[0] - 11, tp[1]); ctx.closePath();
+        ctx.strokeStyle = COL.bright; ctx.lineWidth = 2; ctx.stroke();
+        name(target.title || "Target", tp[0] + 15, tp[1] + 5, COL.bright, 13, "left", 1);
+      }
+      drawNames();
+      if (picked) {
+        p = put(m, picked.v, s);
+        if (onScreen(p, 0)) { ring(p, 12, COL.bright, 1.5, [2, 3]); }
+      }
+
+      /* the telescope */
+      if (sp) {
+        ring(sp, 15, live ? COL.bright : COL.dim, 2, live ? null : [5, 4]);
+        ctx.beginPath();
+        [[0, -22, 0, -9], [0, 9, 0, 22], [-22, 0, -9, 0], [9, 0, 22, 0]].forEach(function (t) {
+          ctx.moveTo(sp[0] + t[0], sp[1] + t[1]); ctx.lineTo(sp[0] + t[2], sp[1] + t[3]);
+        });
+        ctx.strokeStyle = live ? COL.bright : COL.dim; ctx.lineWidth = 2; ctx.stroke();
+      }
+
+      $("chart-follow").textContent = follow ? "Following scope" : "Follow scope";
+      $("chart-follow").classList.toggle("on", follow);
+      if (!scope) { note.textContent = "The cross-hair circle appears once the camera has locked on. Drag to look around."; }
+      else if (!live) { note.textContent = "Dashed circle: the last position. The camera has lost the stars."; }
+      else if (follow) { note.textContent = "The cross-hair circle is where the telescope points. Drag to look around."; }
+      else { note.textContent = "Tap an object for its name. Tap Follow scope to come back to the telescope."; }
+    }
+
+    /* --- touch --- */
+    var fingers = {}, gesture = null;
+    function clampView() {
+      view.alt = Math.max(-0.2, Math.min(89 * RAD, view.alt));
+      view.fov = Math.max(6, Math.min(120, view.fov));
+    }
+    function zoom(factor) { view.fov *= factor; clampView(); draw(); }
+    function pick(x, y) {
+      var best = null, bestD = 28;
+      hits.forEach(function (h) { var d = Math.hypot(h.x - x, h.y - y); if (d < bestD) { bestD = d; best = h.o; } });
+      picked = best;
+      if (!best) { $("chart-info").style.display = "none"; draw(); return; }
+      $("chart-info-title").textContent = best.title + (best.name ? "  " + best.name : "");
+      $("chart-info-text").textContent = [best.type, best.mag !== null && best.mag !== undefined ? "mag " + best.mag : ""].filter(Boolean).join(" · ");
+      $("chart-go").style.display = ""; $("chart-info").style.display = "block"; draw();
+    }
+    cv.addEventListener("pointerdown", function (e) {
+      cv.setPointerCapture(e.pointerId);
+      fingers[e.pointerId] = { x: e.clientX, y: e.clientY };
+      var ids = Object.keys(fingers);
+      if (ids.length === 1) { gesture = { kind: "drag", x: e.clientX, y: e.clientY, moved: 0, t: Date.now() }; }
+      else if (ids.length === 2) {
+        var a = fingers[ids[0]], b = fingers[ids[1]];
+        gesture = { kind: "pinch", d: Math.hypot(a.x - b.x, a.y - b.y) || 1, fov: view.fov };
+      }
+    });
+    cv.addEventListener("pointermove", function (e) {
+      if (!fingers[e.pointerId] || !gesture) { return; }
+      fingers[e.pointerId] = { x: e.clientX, y: e.clientY };
+      var ids = Object.keys(fingers);
+      if (gesture.kind === "pinch" && ids.length >= 2) {
+        var a = fingers[ids[0]], b = fingers[ids[1]];
+        view.fov = gesture.fov * gesture.d / (Math.hypot(a.x - b.x, a.y - b.y) || 1); clampView(); draw(); return;
+      }
+      if (gesture.kind !== "drag") { return; }
+      var dx = e.clientX - gesture.x, dy = e.clientY - gesture.y;
+      gesture.moved += Math.abs(dx) + Math.abs(dy); gesture.x = e.clientX; gesture.y = e.clientY;
+      if (gesture.moved < 8) { return; }
+      follow = false;
+      var s = scale();
+      view.az -= dx / (s * Math.max(0.2, Math.cos(view.alt))); view.alt += dy / s; clampView(); draw();
+    });
+    function lift(e) {
+      if (!fingers[e.pointerId]) { return; }
+      delete fingers[e.pointerId];
+      if (gesture && gesture.kind === "drag" && gesture.moved < 8 && Date.now() - gesture.t < 600) {
+        var box = cv.getBoundingClientRect(); pick(e.clientX - box.left, e.clientY - box.top);
+      }
+      if (!Object.keys(fingers).length) { gesture = null; }
+      else { gesture = { kind: "none" }; }   /* one finger left after a pinch: wait for a fresh touch */
+    }
+    cv.addEventListener("pointerup", lift); cv.addEventListener("pointercancel", lift);
+    cv.addEventListener("wheel", function (e) { e.preventDefault(); zoom(e.deltaY > 0 ? 1.15 : 0.87); }, { passive: false });
+    $("chart-in").onclick = function () { zoom(0.7); };
+    $("chart-out").onclick = function () { zoom(1 / 0.7); };
+    $("chart-follow").onclick = function () { follow = true; draw(); };
+    $("chart-close").onclick = function () { picked = null; $("chart-info").style.display = "none"; draw(); };
+    $("chart-go").onclick = function () {
+      if (!picked) { return; }
+      var name = picked.title;
+      api("/sn/target", { key: picked.key }).then(function () {
+        $("chart-info-text").textContent = name + " is now the target. The arrows are on the Go tab.";
+        $("chart-go").style.display = "none"; schedulePoll(0);
+      }).catch(function (err) { $("chart-info-text").textContent = err.message; });
+    };
+    window.addEventListener("resize", function () { draw(); });
+
+    /* --- the same sky, laid over the camera picture on the align view --- */
+    function cameraRows(cam) {
+      /* PiFinder's camera frame: the rows give image-left, image-up and
+         looking-out for an equatorial vector (checked against the solver's
+         own star matches on the test rig). */
+      var a = cam.ra * RAD, b = (90 - cam.dec) * RAD, c = (90 + cam.roll) * RAD;
+      var ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b), cc = Math.cos(c), sc = Math.sin(c);
+      /* R = Rz(a) Ry(b) Rz(c); the rows wanted are R's columns */
+      return [[ca * cb * cc - sa * sc, sa * cb * cc + ca * sc, -sb * cc],
+              [-ca * cb * sc - sa * cc, -sa * cb * sc + ca * cc, sb * sc],
+              [ca * sb, sa * sb, cb]];
+    }
+    function inFrame(rows, v, f, n) {
+      var z = rows[2][0] * v[0] + rows[2][1] * v[1] + rows[2][2] * v[2];
+      if (z < 0.3) { return null; }
+      return [n / 2 - f * (rows[0][0] * v[0] + rows[0][1] * v[1] + rows[0][2] * v[2]) / z,
+              n / 2 - f * (rows[1][0] * v[0] + rows[1][1] * v[1] + rows[1][2] * v[2]) / z];
+    }
+    function drawAlignSky() {
+      var over = $("align-sky"), c2 = over.getContext("2d");
+      var n = Math.floor(over.clientWidth), dpr = window.devicePixelRatio || 1;
+      if (!n) { return; }
+      if (over.width !== Math.round(n * dpr)) { over.width = over.height = Math.round(n * dpr); }
+      c2.setTransform(dpr, 0, 0, dpr, 0, 0); c2.clearRect(0, 0, n, n);
+      var cam = state && !offline ? state.solve.cam : null;
+      if (!alignOn || !cam || !sky || !$("sky-lines").checked) { return; }
+      var rows = cameraRows(cam), f = (n / 2) / Math.tan(cam.fov * RAD / 2), i, p, q;
+      function inside(pt, pad) { return pt && pt[0] > -pad && pt[0] < n + pad && pt[1] > -pad && pt[1] < n + pad; }
+      c2.beginPath();
+      sky.figures.forEach(function (fig) {
+        for (i = 0; i < fig.ends.length; i += 2) {
+          p = inFrame(rows, fig.ends[i], f, n); q = inFrame(rows, fig.ends[i + 1], f, n);
+          if (p && q && (inside(p, n) || inside(q, n))) { c2.moveTo(p[0], p[1]); c2.lineTo(q[0], q[1]); }
+        }
+      });
+      c2.strokeStyle = "rgba(255, 90, 77, .55)"; c2.lineWidth = 1.2; c2.stroke();
+      c2.font = "12px -apple-system, system-ui, sans-serif"; c2.fillStyle = "#ff8a7f"; c2.strokeStyle = "rgba(255, 90, 77, .9)"; c2.lineWidth = 1;
+      sky.names.forEach(function (name) {
+        p = inFrame(rows, [sky.x[name.i], sky.y[name.i], sky.z[name.i]], f, n);
+        if (!inside(p, -6)) { return; }
+        c2.beginPath(); c2.arc(p[0], p[1], 9, 0, 2 * Math.PI); c2.stroke();
+        c2.textAlign = p[0] > n - 90 ? "right" : "left"; c2.fillText(name.name, p[0] + (p[0] > n - 90 ? -13 : 13), p[1] + 4);
+      });
+      if (things) {
+        things.list.forEach(function (o) {
+          p = inFrame(rows, o.v, f, n);
+          if (!inside(p, -6)) { return; }
+          c2.beginPath(); c2.setLineDash([3, 3]); c2.arc(p[0], p[1], 11, 0, 2 * Math.PI); c2.stroke(); c2.setLineDash([]);
+          c2.textAlign = p[0] > n - 70 ? "right" : "left"; c2.fillText(o.title, p[0] + (p[0] > n - 70 ? -15 : 15), p[1] + 4);
+        });
+      }
+    }
+
+    return {
+      open: function () { load(); loadThings(); draw(); },
+      onState: function () {
+        if (state && state.time.set && state.time.utc) { clock = { utc: Date.parse(state.time.utc), at: Date.now() }; }
+        if (tab === "chart") { loadThings(); draw(); }
+      },
+      loadForAlign: function () { load(); loadThings(); },
+      drawAlignSky: drawAlignSky,
+      /* for tests and for looking at it from the console */
+      debug: {
+        view: view,
+        ready: function () { return !!sky && !!things; },
+        frames: function () { return frame; },
+        setView: function (azDeg, altDeg, fov) { follow = false; view.az = azDeg * RAD; view.alt = altDeg * RAD; view.fov = fov; draw(); },
+        following: function () { return follow; },
+        where: function (raDeg, decDeg) {
+          var lst = sidereal(); if (lst === null) { return null; }
+          var hz = horizonRows(lst), at = altaz(hz, vec(raDeg, decDeg));
+          var p = put(times(viewRows(), hz), vec(raDeg, decDeg), scale());
+          return { x: p ? p[0] : null, y: p ? p[1] : null, alt: at.alt / RAD, az: ((at.az / RAD) % 360 + 360) % 360 };
+        },
+        inCamera: function (cam, raDeg, decDeg, n) { return inFrame(cameraRows(cam), vec(raDeg, decDeg), (n / 2) / Math.tan(cam.fov * RAD / 2), n); },
+        hits: function () { return hits.map(function (h) { return { x: h.x, y: h.y, key: h.o.key, title: h.o.title }; }); },
+        thing: function (key) { return things ? things.list.filter(function (o) { return o.key === key; })[0] : null; },
+        size: function () { return [W, H]; }
+      }
+    };
+  })();
+  window.snChart = chart.debug;
+  function drawAlignSky() { chart.drawAlignSky(); }
+  $("sky-lines").onchange = drawAlignSky;
 
   /* ---------- motion sensor ---------- */
   var imuWait = null;   // { on: wanted state, since: ms } while the software restarts

@@ -15,6 +15,8 @@ interface. This module adds that interface to PiFinder's web server:
 * ``/sn/tonight``    showpiece objects that are up right now
 * ``/sn/near``       showpiece objects close to where the telescope points now
 * ``/sn/object.jpg`` the survey photograph of an object
+* ``/sn/chart/sky``  stars and constellation figures for the phone's star chart
+* ``/sn/chart/objects`` showpieces and planets to mark on it
 * ``/sn/target``     choose / clear the push-to target
 * ``/sn/camera.jpg`` the latest camera frame
 * ``/sn/focus``      focus quality (HFD) of the latest frame
@@ -48,7 +50,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from flask import Response, redirect, request
 
-from PiFinder import calc_utils, config, starnudge, starnudge_imu, utils
+from PiFinder import (
+    calc_utils,
+    config,
+    starnudge,
+    starnudge_chart,
+    starnudge_imu,
+    utils,
+)
 from PiFinder.calc_utils import sf_utils
 from PiFinder.obj_types import OBJ_TYPES
 
@@ -827,6 +836,34 @@ class StarNudgeWeb:
         # the last good one, still inside the freshness window.
         return "locked"
 
+    @staticmethod
+    def _camera_pose(solution, source: Optional[str], status: str) -> Optional[Dict]:
+        """Where the camera frame on screen is looking, for drawing the sky
+        over it: centre RA/Dec, roll and field width, all in degrees.
+
+        Only for a current camera solve. A motion-sensor estimate, or a frame
+        that did not solve, says nothing reliable about the picture being
+        shown, and lines drawn in the wrong place are worse than none."""
+        if status != "locked" or source != "CAM":
+            return None
+        try:
+            camera = solution.pointing.camera.solve
+            fov = solution.diagnostics.FOV
+            pose = {
+                "ra": round(float(camera.RA), 4),
+                "dec": round(float(camera.Dec), 4),
+                "roll": round(float(camera.Roll), 3),
+                "fov": round(float(fov), 3),
+            }
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if (
+            any(value != value for value in pose.values())
+            or not 1.0 < pose["fov"] < 90.0
+        ):
+            return None
+        return pose
+
     def _health(self, now: float) -> Dict[str, Any]:
         """Has the camera or the solver stopped? Judged from how old their
         last output is, since this process cannot see the others directly."""
@@ -874,6 +911,7 @@ class StarNudgeWeb:
             "const": "",
             "stars": None,
             "source": None,
+            "cam": None,
         }
         solution = None
         try:
@@ -904,6 +942,7 @@ class StarNudgeWeb:
                 solve["stars"] = solution.diagnostics.Matches
             except AttributeError:
                 pass
+            solve["cam"] = self._camera_pose(solution, source, status)
         else:
             solution = None
 
@@ -1375,6 +1414,50 @@ class StarNudgeWeb:
             raise ValueError("Unknown power action")
         return {"action": action}
 
+    def chart_objects(self) -> Dict:
+        """What the star chart marks besides stars: the showpiece objects
+        (Messier and Caldwell) and, when the time is known, the planets and
+        the Sun's keep-out circle."""
+        objects = []
+        for record in self.finder.showpieces():
+            if record["type_code"] in _STAR_TYPES:
+                continue  # the chart draws and names stars itself
+            objects.append(
+                {
+                    "key": record["key"],
+                    "title": record["title"],
+                    "name": record.get("name") or "",
+                    "type": record.get("type") or "",
+                    "mag": record.get("mag"),
+                    "ra": round(float(record["ra"]), 3),
+                    "dec": round(float(record["dec"]), 3),
+                }
+            )
+        out: Dict[str, Any] = {"objects": objects, "planets": [], "sun": None}
+        dt = self._now()
+        if dt is None or self._location() is None:
+            return out  # the planets are worked out for a time and a place
+        for planet in self._planets(dt).values():
+            out["planets"].append(
+                {
+                    "key": planet["key"],
+                    "title": planet["title"],
+                    "name": "",
+                    "type": planet["type"],
+                    "mag": planet["mag"],
+                    "ra": round(planet["ra"], 3),
+                    "dec": round(planet["dec"], 3),
+                }
+            )
+        sun = self._sun_danger(dt)
+        if sun is not None:
+            out["sun"] = {
+                "ra": round(sun["ra"], 3),
+                "dec": round(sun["dec"], 3),
+                "keep_out": _SUN_KEEP_OUT_DEG,
+            }
+        return out
+
     def sensor(self) -> Dict:
         """The motion sensor, for the Setup tab: off, settling, missing,
         learning its mounting, or ready."""
@@ -1573,6 +1656,21 @@ def register_starnudge_routes(app, server_instance) -> StarNudgeWeb:
     @app.route("/sn/power", methods=["POST"])
     def sn_power():
         return _guard(lambda: web.power(_body().get("action")))
+
+    @app.route("/sn/chart/sky")
+    def sn_chart_sky():
+        data = starnudge_chart.sky_bytes()
+        if data is None:
+            return _json({"error": "The star chart data is missing"}, 404)
+        response = Response(data, content_type="application/json")
+        response.headers["Content-Encoding"] = "gzip"
+        # The address carries the data's version, so this can be kept a long time
+        response.headers["Cache-Control"] = "public, max-age=2592000"
+        return response
+
+    @app.route("/sn/chart/objects")
+    def sn_chart_objects():
+        return _guard(web.chart_objects)
 
     @app.route("/sn/sensor", methods=["GET", "POST"])
     def sn_sensor():

@@ -1226,3 +1226,123 @@ def test_the_sensor_status_follows_what_the_device_reports(sensor_kit):
 def test_the_page_has_the_sensor_switch(sn):
     page = sn.client.get("/go").get_data(as_text=True)
     assert 'id="imu-on"' in page and "Motion sensor" in page
+
+
+# --------------------------------------------------------------------------- #
+# Star chart
+# --------------------------------------------------------------------------- #
+@pytest.mark.unit
+def test_the_sky_data_is_served_compressed_and_cacheable(sn):
+    import gzip
+    import json
+
+    answer = sn.client.get("/sn/chart/sky?v=1")
+    assert answer.status_code == 200
+    assert answer.headers["Content-Encoding"] == "gzip"
+    assert answer.headers["Content-Type"].startswith("application/json")
+    assert "max-age" in answer.headers["Cache-Control"]
+    sky = json.loads(gzip.decompress(answer.data).decode("utf-8"))
+    assert len(sky["stars"]) // 3 > 15000 and len(sky["figures"]) == 88
+
+
+@pytest.mark.unit
+def test_a_missing_sky_file_is_reported_not_crashed_on(sn, monkeypatch):
+    monkeypatch.setattr(starnudge_web.starnudge_chart, "sky_bytes", lambda: None)
+    assert sn.client.get("/sn/chart/sky").status_code == 404
+
+
+@pytest.mark.unit
+def test_chart_objects_are_the_showpieces_without_the_stars(sn):
+    listing = sn.client.get("/sn/chart/objects").get_json()
+    titles = {obj["title"] for obj in listing["objects"]}
+    assert {"M 31", "M 13", "M 57", "M 42"} <= titles
+    assert any(not title.startswith("M ") for title in titles), "Caldwell objects too"
+    assert (
+        "Vega" not in titles and "Sirius" not in titles
+    ), "the chart names stars itself"
+    assert 150 < len(listing["objects"]) < 260
+    m57 = next(obj for obj in listing["objects"] if obj["title"] == "M 57")
+    assert (
+        m57["key"].startswith("o:")
+        and m57["type"]
+        and m57["mag"] == pytest.approx(8.8, abs=0.3)
+    )
+    assert (m57["ra"], m57["dec"]) == (
+        pytest.approx(283.4, abs=0.1),
+        pytest.approx(33.03, abs=0.1),
+    )
+    # Without the time there are no planets to place and no Sun to warn of
+    assert listing["planets"] == [] and listing["sun"] is None
+
+
+@pytest.mark.unit
+def test_chart_shows_planets_at_night_and_the_sun_by_day(sn):
+    located(sn, NIGHT)
+    night = sn.client.get("/sn/chart/objects").get_json()
+    names = {planet["title"] for planet in night["planets"]}
+    assert {"Jupiter", "Saturn", "Moon"} <= names
+    assert all(planet["key"].startswith("p:") for planet in night["planets"])
+    assert night["sun"] is None
+
+    sn.web._planet_cache = (0.0, None, {})
+    located(sn, NIGHT.replace(hour=18))  # local midday at the test site
+    day = sn.client.get("/sn/chart/objects").get_json()
+    assert (
+        day["sun"] is not None
+        and day["sun"]["keep_out"] == starnudge_web._SUN_KEEP_OUT_DEG
+    )
+    assert 0 <= day["sun"]["ra"] < 360 and -24 < day["sun"]["dec"] < 24
+
+
+def camera_solved(ra, dec, roll, fov, source="CAM", fix_age=0.3):
+    from PiFinder.types.positioning import Pointing, PointingAxis, SolveDiagnostics
+
+    estimate = pointing_at(ra, dec, source, fix_age=fix_age)
+    seen = Pointing(
+        RA=ra + 1.0, Dec=dec - 0.5, Roll=roll
+    )  # the camera is not the eyepiece
+    estimate.pointing.camera = PointingAxis(solve=seen, estimate=seen)
+    estimate.diagnostics = SolveDiagnostics(Matches=20, FOV=fov)
+    return estimate
+
+
+def camera_pose(sn, estimate):
+    sn.state.solution = lambda: estimate
+    sn.state.solve_state = lambda: True
+    return sn.client.get("/sn/state").get_json()["solve"]["cam"]
+
+
+@pytest.mark.unit
+def test_state_carries_where_the_camera_picture_is_looking(sn):
+    located(sn)
+    pose = camera_pose(sn, camera_solved(279.2, 38.8, 312.18, 10.202))
+    # The camera's own solve, not the eyepiece (aligned) position
+    assert pose == {"ra": 280.2, "dec": 38.3, "roll": 312.18, "fov": 10.202}
+
+
+@pytest.mark.unit
+def test_no_camera_pose_unless_the_picture_itself_just_solved(sn):
+    located(sn)
+    # A motion-sensor estimate says where the scope is, not what is in the picture
+    assert camera_pose(sn, camera_solved(279.2, 38.8, 10.0, 10.2, source="IMU")) is None
+    # The newest frame did not solve
+    assert (
+        camera_pose(sn, camera_solved(279.2, 38.8, 10.0, 10.2, source="CAM_FAILED"))
+        is None
+    )
+    # The last solve is old
+    assert camera_pose(sn, camera_solved(279.2, 38.8, 10.0, 10.2, fix_age=30.0)) is None
+    # No field width, or a nonsense one: nothing to scale the drawing by
+    assert camera_pose(sn, camera_solved(279.2, 38.8, 10.0, None)) is None
+    assert camera_pose(sn, camera_solved(279.2, 38.8, 10.0, float("nan"))) is None
+    assert camera_pose(sn, camera_solved(279.2, 38.8, 10.0, 0.0)) is None
+    # Nothing solved yet
+    sn.state.solution = lambda: None
+    assert sn.client.get("/sn/state").get_json()["solve"]["cam"] is None
+
+
+@pytest.mark.unit
+def test_the_page_has_the_chart_tab_and_the_align_overlay(sn):
+    page = sn.client.get("/go").get_data(as_text=True)
+    assert 'data-tab="chart"' in page and 'id="chart"' in page
+    assert 'id="align-sky"' in page and 'id="sky-lines"' in page
