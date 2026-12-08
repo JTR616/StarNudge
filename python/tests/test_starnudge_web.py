@@ -761,3 +761,244 @@ def test_catalog_hides_objects_near_the_sun_in_daylight(sn):
         sep = starnudge_web.angular_separation(sun["ra"], sun["dec"], o["ra"], o["dec"])
         assert sep >= 30
     assert len(data["objects"]) < 110
+
+
+# --------------------------------------------------------------------------- #
+# Near here: what is close to where the telescope points right now
+# --------------------------------------------------------------------------- #
+
+
+def near(sn, estimate, query=""):
+    sn.state.solution = lambda: estimate
+    return sn.client.get("/sn/near" + query).get_json()
+
+
+@pytest.mark.unit
+def test_near_here_needs_time_and_site(sn):
+    listing = near(sn, pointing_at(M31_RA, M31_DEC, "CAM", fix_age=0.5))
+    assert listing["ready"] is False and listing["objects"] == []
+
+
+@pytest.mark.unit
+def test_near_here_needs_a_current_fix(sn):
+    located(sn)
+    nothing = sn.client.get("/sn/near").get_json()
+    assert nothing["ready"] is True and nothing["fixed"] is False
+    assert nothing["objects"] == []
+    # An old position is somewhere the telescope used to point
+    old = near(sn, pointing_at(M31_RA, M31_DEC, "CAM", fix_age=120, attempt_age=120))
+    assert old["fixed"] is False and old["status"] == "lost"
+    assert old["objects"] == []
+
+
+@pytest.mark.unit
+def test_near_here_lists_what_is_close_nearest_first(sn):
+    located(sn)
+    listing = near(sn, pointing_at(M31_RA, M31_DEC, "CAM", fix_age=0.5))
+    assert listing["fixed"] is True and listing["radius"] == 20.0
+    titles = [obj["title"] for obj in listing["objects"]]
+    assert titles[0] == "M 31" and listing["objects"][0]["sep"] < 0.2
+    # Its two companions and the Triangulum galaxy are all inside 20 degrees
+    assert {"M 32", "M 110", "M 33"} <= set(titles)
+    seps = [obj["sep"] for obj in listing["objects"]]
+    assert seps == sorted(seps) and max(seps) <= 20.0
+    for obj in listing["objects"]:
+        assert obj["alt"] >= starnudge_web._NEAR_MIN_ALT
+        assert obj["type_code"] not in starnudge_web._STAR_TYPES
+        assert obj["key"].startswith(("o:", "p:"))
+
+
+@pytest.mark.unit
+def test_near_here_can_include_bright_stars(sn):
+    located(sn)
+    estimate = pointing_at(M31_RA, M31_DEC, "CAM", fix_age=0.5)
+    without = near(sn, estimate)["objects"]
+    with_stars = near(sn, estimate, "?stars=1")["objects"]
+    extra = [o for o in with_stars if o["type_code"] in starnudge_web._STAR_TYPES]
+    assert extra, "Mirach and Alpheratz are within 20 degrees of M31"
+    assert len(with_stars) == len(without) + len(extra)
+
+
+@pytest.mark.unit
+def test_near_here_radius_is_one_of_the_offered_circles(sn):
+    located(sn)
+    estimate = pointing_at(M31_RA, M31_DEC, "CAM", fix_age=0.5)
+    tight = near(sn, estimate, "?radius=10")
+    wide = near(sn, estimate, "?radius=40")
+    assert tight["radius"] == 10.0 and wide["radius"] == 40.0
+    assert all(obj["sep"] <= 10.0 for obj in tight["objects"])
+    assert len(wide["objects"]) > len(tight["objects"])
+    assert "M 33" not in [obj["title"] for obj in tight["objects"]]  # 14.8 deg away
+    # Anything else falls back to the default instead of scanning the whole sky
+    for odd in ("?radius=180", "?radius=-5", "?radius=wide"):
+        assert near(sn, estimate, odd)["radius"] == 20.0
+
+
+@pytest.mark.unit
+def test_near_here_says_which_way_each_object_lies(sn):
+    located(sn)
+    m33_ra, m33_dec = 23.462, 30.660
+    listing = near(sn, pointing_at(m33_ra, m33_dec, "CAM", fix_age=0.5))
+    here_alt, here_az = sn.web._altaz(m33_ra, m33_dec, NIGHT)
+    m31 = next(obj for obj in listing["objects"] if obj["title"] == "M 31")
+    assert m31["d_alt"] == pytest.approx(m31["alt"] - here_alt, abs=0.2)
+    expected_az = (m31["az"] - here_az + 180.0) % 360.0 - 180.0
+    assert m31["d_az"] == pytest.approx(expected_az, abs=0.2)
+    # A mount set to reversed azimuth arrows gets the same reversal here
+    sn.web._option = lambda name, default=None: (
+        "Reverse" if name == "pushto_az_arrows" else default
+    )
+    flipped = near(sn, pointing_at(m33_ra, m33_dec, "CAM", fix_age=0.5))
+    m31_flipped = next(obj for obj in flipped["objects"] if obj["title"] == "M 31")
+    assert m31_flipped["d_az"] == pytest.approx(-m31["d_az"], abs=0.2)
+
+
+@pytest.mark.unit
+def test_near_here_never_offers_anything_beside_the_sun(sn):
+    located(sn, NOON)
+    sun = sn.web._sun_danger(NOON)
+    assert sun is not None
+    listing = near(
+        sn, pointing_at(sun["ra"], sun["dec"], "CAM", fix_age=0.5), "?stars=1"
+    )
+    assert listing["sun_up"] is True and listing["objects"] == []
+
+
+# --------------------------------------------------------------------------- #
+# Object photographs
+# --------------------------------------------------------------------------- #
+
+
+def file_picture(tmp_path, name, size=1024):
+    folder = tmp_path / "catalog_images" / name[-1]
+    folder.mkdir(parents=True, exist_ok=True)
+    Image.new("L", (size, size), 90).save(folder / f"{name}_POSS.jpg")
+
+
+def key_of(sn, text):
+    return sn.client.get(f"/sn/search?q={text}").get_json()["objects"][0]["key"]
+
+
+@pytest.mark.unit
+def test_an_object_photograph_is_served_phone_sized(sn, tmp_path):
+    file_picture(tmp_path, "M31")
+    key = key_of(sn, "m31")
+    reply = sn.client.get(f"/sn/object.jpg?key={key}")
+    assert reply.status_code == 200 and reply.data[:2] == b"\xff\xd8"
+    assert "max-age" in reply.headers["Cache-Control"]
+    import io as _io
+
+    picture = Image.open(_io.BytesIO(reply.data))
+    assert picture.size == (512, 512) and picture.mode == "L"
+    # ...and the chosen target says a picture exists
+    target = sn.client.post("/sn/target", json={"key": key}).get_json()["target"]
+    assert target["image"] is True
+
+
+@pytest.mark.unit
+def test_a_photograph_filed_under_another_designation_is_found(sn, tmp_path):
+    file_picture(tmp_path, "NGC224")  # M31's NGC number
+    assert sn.client.get(f"/sn/object.jpg?key={key_of(sn, 'm31')}").status_code == 200
+
+
+@pytest.mark.unit
+def test_no_photograph_is_a_plain_404_not_an_error(sn, tmp_path):
+    key = key_of(sn, "m31")
+    assert sn.client.get(f"/sn/object.jpg?key={key}").status_code == 404
+    target = sn.client.post("/sn/target", json={"key": key}).get_json()["target"]
+    assert target["image"] is False
+    for bad in ("p:JUPITER", "o:notanumber", "o:999999999", "", "x"):
+        assert sn.client.get(f"/sn/object.jpg?key={bad}").status_code == 404
+
+
+@pytest.mark.unit
+def test_photograph_lookup_only_ever_opens_plain_file_names(sn, tmp_path):
+    file_picture(tmp_path, "M31")
+    outside = tmp_path / "secret_POSS.jpg"
+    Image.new("L", (8, 8)).save(outside)
+    sn.web.finder.image_names = lambda object_id: ["../../secret", "a/../M31", "M31"]
+    path = sn.web._image_path(1)
+    assert path is not None and path.endswith("M31_POSS.jpg")
+    sn.web.finder.image_names = lambda object_id: ["../../secret", "..", "/etc/passwd"]
+    assert sn.web._image_path(1) is None
+
+
+# --------------------------------------------------------------------------- #
+# Focus when the lens is a long way out
+# --------------------------------------------------------------------------- #
+
+
+def disc_frame(discs, specks=(), level=70, seed=1):
+    """A noisy dark frame with flat-topped discs (x, y, diameter): what a
+    badly defocused star or lamp looks like. ``specks`` are tiny sharp dots."""
+    rng = np.random.default_rng(seed)
+    ys, xs = np.mgrid[0:512, 0:512]
+    frame = 10.0 + rng.normal(0.0, 1.5, (512, 512))
+    for x, y, diameter in discs:
+        frame[(xs - x) ** 2 + (ys - y) ** 2 <= (diameter / 2.0) ** 2] += level
+    for x, y in specks:
+        frame[y : y + 2, x : x + 2] += 150
+    return Image.fromarray(np.clip(frame, 0, 255).astype(np.uint8), mode="L").convert(
+        "RGB"
+    )
+
+
+@pytest.mark.unit
+def test_a_defocused_disc_is_reported_by_its_width_not_as_a_star(sn):
+    sn.server.camera_image = FakeCamera(disc_frame([(256, 256, 120)]))
+    reading = sn.client.get("/sn/focus").get_json()
+    assert reading["hfd"] is None and reading["stars"] == 0
+    assert reading["too_defocused"] is True
+    assert reading["blob"] == pytest.approx(120, abs=6)
+    assert reading["blob_pct"] == pytest.approx(23, abs=2)
+
+
+@pytest.mark.unit
+def test_the_disc_width_shrinks_as_focus_improves(sn):
+    widths = []
+    for diameter in (300, 200, 120, 70):
+        sn.server.camera_image = FakeCamera(disc_frame([(256, 256, diameter)]))
+        widths.append(sn.client.get("/sn/focus").get_json()["blob"])
+    assert widths == sorted(widths, reverse=True)
+    assert widths[0] == pytest.approx(300, abs=8) and widths[-1] == pytest.approx(
+        70, abs=6
+    )
+
+
+@pytest.mark.unit
+def test_a_row_of_lamps_is_sized_by_one_disc_not_the_whole_row(sn):
+    # Three overlapping discs side by side, as a string of lights gives
+    sn.server.camera_image = FakeCamera(
+        disc_frame([(180, 256, 100), (250, 256, 100), (320, 256, 100)])
+    )
+    reading = sn.client.get("/sn/focus").get_json()
+    assert reading["blob"] == pytest.approx(100, abs=6)
+
+
+@pytest.mark.unit
+def test_specks_beside_a_big_disc_are_not_passed_off_as_a_focus_number(sn):
+    # First light, 7 Dec 2026: a frame-filling disc read "12.9 from 4 stars"
+    sn.server.camera_image = FakeCamera(
+        disc_frame(
+            [(300, 260, 330)], specks=[(40, 40), (60, 470), (480, 30), (30, 250)]
+        )
+    )
+    reading = sn.client.get("/sn/focus").get_json()
+    assert reading["hfd"] is None and reading["stars"] == 0
+    assert reading["too_defocused"] is True and reading["blob"] > 300
+
+
+@pytest.mark.unit
+def test_a_sharp_star_still_gets_a_focus_number_and_no_disc(sn):
+    sn.server.camera_image = FakeCamera(star_frame(256.0, 256.0))
+    reading = sn.client.get("/sn/focus").get_json()
+    assert reading["hfd"] is not None and reading["blob"] is None
+    assert reading["too_defocused"] is False
+
+
+@pytest.mark.unit
+def test_an_empty_sky_has_neither_star_nor_disc(sn):
+    sn.server.camera_image = FakeCamera(disc_frame([]))
+    reading = sn.client.get("/sn/focus").get_json()
+    assert reading["hfd"] is None and reading["blob"] is None
+    assert reading["too_defocused"] is False

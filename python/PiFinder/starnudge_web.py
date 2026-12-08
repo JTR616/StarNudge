@@ -13,6 +13,8 @@ interface. This module adds that interface to PiFinder's web server:
 * ``/sn/sites``      saved observing sites (PiFinder's Locations)
 * ``/sn/search``     find an object by name or designation
 * ``/sn/tonight``    showpiece objects that are up right now
+* ``/sn/near``       showpiece objects close to where the telescope points now
+* ``/sn/object.jpg`` the survey photograph of an object
 * ``/sn/target``     choose / clear the push-to target
 * ``/sn/camera.jpg`` the latest camera frame
 * ``/sn/focus``      focus quality (HFD) of the latest frame
@@ -35,6 +37,7 @@ import io
 import json
 import logging
 import math
+import os
 import re
 import sqlite3
 import threading
@@ -123,6 +126,19 @@ _FIX_FRESH_SECONDS = 5.0
 _STALL_SECONDS = 60.0
 _MAX_QUERY_LENGTH = 64
 _CAMERA_NATIVE = 512
+# "Near here": how wide a circle around the current pointing may be asked for,
+# the lowest an object may sit and still be offered, and how many to list.
+_NEAR_RADII = (10.0, 20.0, 40.0)
+_NEAR_DEFAULT_RADIUS = 20.0
+_NEAR_MIN_ALT = 10.0
+_NEAR_LIMIT = 40
+_STAR_TYPES = {"*", "D*", "***"}
+# Object photographs are sent to the phone no larger than this, in pixels.
+_OBJECT_IMAGE_SIZE = 512
+# A bright patch wider than this many pixels is a badly defocused star, not
+# one whose size the focus number can measure (focus_hfd's own cap).
+_FOCUS_BLOB_CAP_PX = 50
+_SAFE_IMAGE_NAME_RE = re.compile(r"^[A-Za-z0-9+_.\-]+$")
 
 
 def _json(data: Any, status: int = 200) -> Response:
@@ -298,6 +314,40 @@ class ObjectFinder:
     def get(self, object_id: int) -> Optional[Dict]:
         with self._connect() as conn:
             return self._records_for(conn, [int(object_id)]).get(int(object_id))
+
+    def image_names(self, object_id: int) -> List[str]:
+        """The names an object's photograph may be filed under, most likely
+        first: each catalog designation without its space ("M31"), then its
+        other names with the spaces removed. PiFinder's image set is filed
+        by exactly these (see ``cat_images.resolve_image_name``)."""
+        with self._connect() as conn:
+            listings = [
+                (row["catalog_code"], row["sequence"])
+                for row in conn.execute(
+                    "SELECT catalog_code, sequence FROM catalog_objects "
+                    "WHERE object_id = ?",
+                    (int(object_id),),
+                )
+            ]
+            names = [
+                row["common_name"]
+                for row in conn.execute(
+                    "SELECT common_name FROM names WHERE object_id = ? ORDER BY rowid",
+                    (int(object_id),),
+                )
+            ]
+        listings.sort(
+            key=lambda entry: _TITLE_PRIORITY.index(entry[0])
+            if entry[0] in _TITLE_PRIORITY
+            else len(_TITLE_PRIORITY)
+        )
+        out: List[str] = []
+        for candidate in [f"{code}{seq}" for code, seq in listings] + [
+            "".join(str(name).split()) for name in names
+        ]:
+            if candidate and candidate not in out:
+                out.append(candidate)
+        return out
 
     def search(self, text: str, limit: int = 25) -> List[Dict]:
         """Objects matching a designation ("m 31") or part of a name."""
@@ -670,6 +720,7 @@ class StarNudgeWeb:
             record = self.finder.get(int(value))
             if record is None:
                 raise ValueError("Unknown object")
+            record = dict(record, image=self._image_path(int(value)) is not None)
         elif kind == "p":
             dt = self._now()
             if dt is None or self._location() is None:
@@ -965,6 +1016,130 @@ class StarNudgeWeb:
         visible.sort(key=brightness)
         return {"ready": True, "sun_up": sun is not None, "objects": visible[:60]}
 
+    def near(self, radius: float = _NEAR_DEFAULT_RADIUS, stars: bool = False) -> Dict:
+        """Showpiece objects close to where the telescope points right now,
+        nearest first.
+
+        Built for a sky that is only partly clear: aim at the open patch and
+        ask what is in it. Needs a current pointing fix; an old position is
+        never used, because the list would describe somewhere else."""
+        try:
+            radius = float(radius)
+        except (TypeError, ValueError):
+            radius = _NEAR_DEFAULT_RADIUS
+        if radius not in _NEAR_RADII:
+            radius = _NEAR_DEFAULT_RADIUS
+        out: Dict[str, Any] = {
+            "ready": False,
+            "fixed": False,
+            "status": "none",
+            "radius": radius,
+            "const": "",
+            "sun_up": False,
+            "objects": [],
+        }
+        dt = self._now()
+        if dt is None or self._location() is None:
+            return out
+        out["ready"] = True
+        try:
+            solution = self.shared_state.solution()
+        except Exception:
+            solution = None
+        if solution is None or not solution.has_pointing():
+            return out
+        source = solution.solve_source.value if solution.solve_source else None
+        status = self._fix_status(source, self._fix_age(solution, time.time()))
+        out["status"] = status
+        if status not in ("locked", "tracking"):
+            return out
+        out["fixed"] = True
+        out["const"] = solution.constellation or ""
+        aligned = solution.pointing.aligned.estimate
+        here_ra, here_dec = float(aligned.RA), float(aligned.Dec)
+        here_alt, here_az = self._altaz(here_ra, here_dec, dt)
+        reverse_az = self._option("pushto_az_arrows", "Default") == "Reverse"
+
+        sun = self._sun_danger(dt)
+        out["sun_up"] = sun is not None
+        candidates: List[Dict] = list(self._planets(dt).values())
+        candidates.extend(self.finder.showpieces())
+        found = []
+        for record in candidates:
+            if not stars and record["type_code"] in _STAR_TYPES:
+                continue
+            sep = angular_separation(here_ra, here_dec, record["ra"], record["dec"])
+            if sep > radius:
+                continue
+            if self._near_sun(sun, record["ra"], record["dec"]):
+                continue
+            obj = self._with_altaz(record, dt, True)
+            if obj.get("alt") is None or obj["alt"] < _NEAR_MIN_ALT:
+                continue
+            obj["sep"] = round(sep, 1)
+            # Which way to push, as the Go tab would show it
+            obj["d_az"] = obj["d_alt"] = None
+            if (
+                here_alt is not None
+                and here_az is not None
+                and obj.get("az") is not None
+            ):
+                d_az = (obj["az"] - here_az + 180.0) % 360.0 - 180.0
+                obj["d_az"] = round(-d_az if reverse_az else d_az, 1)
+                obj["d_alt"] = round(obj["alt"] - here_alt, 1)
+            found.append(obj)
+        found.sort(key=lambda obj: obj["sep"])
+        out["objects"] = found[:_NEAR_LIMIT]
+        return out
+
+    # -- object photographs -------------------------------------------------- #
+
+    def _image_path(self, object_id: int) -> Optional[str]:
+        """The survey photograph for an object, if the image set has one."""
+        base = os.path.join(str(utils.data_dir), "catalog_images")
+        try:
+            names = self.finder.image_names(object_id)
+        except Exception as e:
+            logger.debug("image lookup failed: %s", e)
+            return None
+        for name in names:
+            # Names come from the object database; keep to plain file names
+            if not _SAFE_IMAGE_NAME_RE.match(name) or not name[-1].isalnum():
+                continue
+            path = os.path.join(base, name[-1], f"{name}_POSS.jpg")
+            if os.path.isfile(path):
+                return path
+        return None
+
+    def object_jpeg(self, key: str) -> Optional[bytes]:
+        """The photograph of object ``key`` as a greyscale JPEG sized for a
+        phone, or None when there is none (planets, and objects the image
+        set does not cover). The page tints it red like the camera views."""
+        kind, _, value = (key or "").partition(":")
+        if kind != "o":
+            return None
+        try:
+            path = self._image_path(int(value))
+        except (TypeError, ValueError):
+            return None
+        if path is None:
+            return None
+        from PIL import Image
+
+        try:
+            with Image.open(path) as image:
+                image = image.convert("L")
+                if max(image.size) > _OBJECT_IMAGE_SIZE:
+                    # Pillow moved the filter names in 9.1; work with either
+                    lanczos = getattr(Image, "Resampling", Image).LANCZOS
+                    image.thumbnail((_OBJECT_IMAGE_SIZE, _OBJECT_IMAGE_SIZE), lanczos)
+                buffer = io.BytesIO()
+                image.save(buffer, format="JPEG", quality=80)
+        except Exception as e:
+            logger.warning("Could not read object image %s: %s", path, e)
+            return None
+        return buffer.getvalue()
+
     def catalogs(self) -> List[Dict]:
         return self.finder.browse_catalogs()
 
@@ -1056,14 +1231,66 @@ class StarNudgeWeb:
 
         from PiFinder import focus as focus_module
 
-        result = focus_module.focus_hfd(np.asarray(frame.convert("L")))
+        pixels = np.asarray(frame.convert("L"))
+        result = focus_module.focus_hfd(pixels)
         hfd = result.median_hfd
-        return {
+        out = {
             "available": True,
             "hfd": None if hfd is None else round(float(hfd), 2),
             "stars": int(result.n_used),
             "too_defocused": bool(result.too_defocused),
+            "blob": None,
+            "blob_pct": None,
         }
+        # Far out of focus a star is a wide disc. The star measure cannot size
+        # it, and may instead latch on to specks around its edge and report a
+        # number that means nothing. When there is such a disc, report its
+        # width: that is the number that shrinks as the lens nears focus.
+        region = self._largest_bright_region(pixels)
+        if region is not None:
+            short_side = region[0]
+            if short_side > _FOCUS_BLOB_CAP_PX or (
+                hfd is None and result.too_defocused
+            ):
+                out.update(
+                    hfd=None,
+                    stars=0,
+                    too_defocused=True,
+                    blob=int(short_side),
+                    blob_pct=int(round(100.0 * short_side / min(pixels.shape))),
+                )
+        return out
+
+    @staticmethod
+    def _largest_bright_region(pixels) -> Optional[Tuple[int, int]]:
+        """(short side, long side) in pixels of the biggest connected bright
+        patch in a frame, or None when nothing stands out from the sky.
+
+        The short side is used as "the width of the disc": several lights in
+        a row merge into one long patch whose height is still one disc."""
+        import numpy as np
+        from scipy import ndimage
+
+        from PiFinder import focus as focus_module
+
+        image = np.asarray(pixels, dtype=np.float32)
+        # Same background, noise and 5 sigma threshold as the star measure
+        background, sigma = focus_module._estimate_background_noise(image)
+        mask = ndimage.gaussian_filter(image, sigma=1.0) > background + 5.0 * sigma
+        labeled, count = ndimage.label(mask)
+        if count == 0:
+            return None
+        best: Optional[Tuple[int, int]] = None
+        for box in ndimage.find_objects(labeled):
+            if box is None:
+                continue
+            height = box[0].stop - box[0].start
+            width = box[1].stop - box[1].start
+            if best is None or height * width > best[0] * best[1]:
+                best = (height, width)
+        if best is None:
+            return None
+        return (min(best), max(best))
 
     def set_day_mode(self, on: bool) -> Dict:
         queue = self.server.camera_command_queue
@@ -1214,6 +1441,25 @@ def register_starnudge_routes(app, server_instance) -> StarNudgeWeb:
     @app.route("/sn/tonight")
     def sn_tonight():
         return _guard(lambda: web.tonight(request.args.get("group", "all")))
+
+    @app.route("/sn/near")
+    def sn_near():
+        return _guard(
+            lambda: web.near(
+                request.args.get("radius", _NEAR_DEFAULT_RADIUS),
+                stars=request.args.get("stars", "0") == "1",
+            )
+        )
+
+    @app.route("/sn/object.jpg")
+    def sn_object_image():
+        data = web.object_jpeg(request.args.get("key", ""))
+        if data is None:
+            return _json({"error": "No picture for this object"}, 404)
+        response = Response(data, content_type="image/jpeg")
+        # The photograph of an object never changes: let the phone keep it
+        response.headers["Cache-Control"] = "public, max-age=604800"
+        return response
 
     @app.route("/sn/catalogs")
     def sn_catalogs():

@@ -47,8 +47,10 @@
   #catalogs .chip, #cat-sort .chip, #cat-back { font-size: 14px; padding: 7px 12px; }
   #cat-title { font-size: 24px; font-weight: 700; color: var(--bright); line-height: 1.1; }
   #cat-count { margin: 2px 0 0; font-size: 13px; }
-  #cat-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 8px; }
-  #cat-bar .filters { padding: 0; }
+  #cat-bar, #near-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 8px; }
+  #cat-bar .filters, #near-bar .filters { padding: 0; }
+  #near-bar .toggle { margin: 0; white-space: nowrap; }
+  ul.list li .alt .way { font-size: 20px; color: var(--bright); margin-right: 4px; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .1em; color: var(--dim);
     margin: 20px 0 8px; font-weight: 600; }
   h2:first-child { margin-top: 0; }
@@ -96,6 +98,10 @@
   .cam .mark.new::before, .cam .mark.new::after { background: #fff; }
   #hfd { font-size: 56px; font-weight: 800; color: var(--bright); text-align: center; font-variant-numeric: tabular-nums; }
   #hfd-word { text-align: center; }
+  #hfd-unit { text-align: center; font-size: 13px; color: var(--dim); min-height: 18px; margin-top: -4px; }
+  #hfd-trend { text-align: center; color: var(--bright); font-weight: 600; min-height: 22px; margin: 4px 0 8px; }
+  #obj-pic { margin-top: 18px; }
+  #obj-pic .note { text-align: center; }
   label { display: block; font-size: 13px; color: var(--dim); margin: 10px 0 4px; }
   a { color: var(--text); }
   .links a { display: block; padding: 10px 0; border-bottom: 1px solid var(--line); text-decoration: none; }
@@ -119,11 +125,20 @@
     <input id="q" type="search" placeholder="Search: M31, Orion Nebula, Jupiter…" autocomplete="off" autocapitalize="off" spellcheck="false">
     <div class="filters" id="filters">
       <button class="chip on" data-g="all">Tonight's best</button>
+      <button class="chip" data-g="near">Near here</button>
       <button class="chip" data-g="planets">Planets</button>
       <button class="chip" data-g="galaxies">Galaxies</button>
       <button class="chip" data-g="clusters">Clusters</button>
       <button class="chip" data-g="nebulae">Nebulae</button>
       <button class="chip" data-g="stars">Stars</button>
+    </div>
+    <div id="near-bar" style="display:none">
+      <div class="filters" id="near-radius">
+        <button class="chip" data-r="10">Within 10&deg;</button>
+        <button class="chip on" data-r="20">20&deg;</button>
+        <button class="chip" data-r="40">40&deg;</button>
+      </div>
+      <label class="toggle"><input type="checkbox" id="near-stars"> Stars too</label>
     </div>
     <div id="cat-home" style="display:none">
       <h2 style="margin-top:12px">Browse a catalog</h2>
@@ -166,6 +181,10 @@
         <button class="btn" data-tab="find">Change target</button>
         <button class="btn" id="clear">Clear</button>
       </div>
+      <div id="obj-pic" style="display:none">
+        <div class="cam"><img id="obj-img" alt=""></div>
+        <p class="note">Survey photo of this object, about 1&deg; wide.</p>
+      </div>
     </div>
   </section>
 
@@ -192,8 +211,11 @@
     <h2>Focus</h2>
     <div class="panel">
       <p class="note">Aim at stars. Turn the lens a little at a time and wait for the number to settle. Lower is sharper: stop where it is smallest.</p>
+      <p class="note">Starting from scratch? Leave about 6 mm between the top of the lens holder and the lip of the lens. If the picture gives you nothing to steer by, aim at a bright light across the yard: it shows as a disc however far out the lens is. Shrink the disc, then finish on a star.</p>
       <div id="hfd">--</div>
+      <div id="hfd-unit"></div>
       <div id="hfd-word" class="note">Open this section to start</div>
+      <div id="hfd-trend"></div>
       <button class="btn" id="focus-toggle">Start focus view</button>
       <div class="cam" id="focus-cam" style="display:none;margin-top:12px"><img id="focus-img" alt=""></div>
     </div>
@@ -381,15 +403,36 @@
     var meta = [o.type, o.const, o.mag !== null && o.mag !== undefined ? "mag " + o.mag : ""].filter(Boolean).join(" · ");
     if (meta) { bits.push(esc(meta)); }
     var alt = "";
-    if (o.alt !== null && o.alt !== undefined) {
+    if (o.sep !== null && o.sep !== undefined) {
+      /* Near here: how far to push and roughly which way */
+      alt = "<span class=\"way\">" + wayArrow(o.d_az, o.d_alt, o.alt) + "</span>" +
+        (o.sep < 10 ? o.sep.toFixed(1) : Math.round(o.sep)) + "° away";
+    } else if (o.alt !== null && o.alt !== undefined) {
       alt = o.alt <= 0 ? "below<br>horizon" : Math.round(o.alt) + (o.low ? "° · low" : "° up");
     }
     var down = (o.alt !== null && o.alt !== undefined && o.alt < 0) ? " class=\"down\"" : "";
     return "<li data-key=\"" + esc(o.key) + "\"" + down + "><div class=\"t\"><b>" + esc(o.title) +
       "</b><span>" + bits.join(" — ") + "</span></div><div class=\"alt\">" + alt + "</div></li>";
   }
+  /* One of eight arrows for "that way", in the same sense as the Go tab:
+     right is turn right, up is tilt up. Sideways turns shrink near the
+     zenith, so the turn is scaled by the cosine of the altitude. */
+  function wayArrow(dAz, dAlt, alt) {
+    if (dAz === null || dAz === undefined || dAlt === null || dAlt === undefined) { return ""; }
+    var dx = dAz * Math.cos(((alt || 0) * Math.PI) / 180), dy = dAlt;
+    if (Math.abs(dx) < 0.3 && Math.abs(dy) < 0.3) { return "•"; }
+    var arrows = ["→", "↗", "↑", "↖", "←", "↙", "↓", "↘"];
+    var turn = Math.atan2(dy, dx) / (Math.PI / 4);
+    return arrows[((Math.round(turn) % 8) + 8) % 8];
+  }
+  /* Only touch the list when it really changed: Near here refreshes itself
+     every few seconds, and rebuilding identical rows could swallow a tap. */
+  function setResults(html) {
+    var el = $("results");
+    if (el._html !== html) { el.innerHTML = html; el._html = html; }
+  }
   function fill(objects, emptyText) {
-    $("results").innerHTML = objects.map(rowHtml).join("");
+    setResults(objects.map(rowHtml).join(""));
     $("find-note").textContent = objects.length ? "" : emptyText;
   }
   /* Browsing one whole catalog replaces the search box and tonight's list
@@ -408,6 +451,7 @@
     $("filters").style.display = on ? "none" : "";
     $("cat-home").style.display = (!on && $("catalogs").children.length) ? "block" : "none";
     $("cat-view").style.display = on ? "block" : "none";
+    if (on) { $("near-bar").style.display = "none"; }
   }
   function loadCatalog() {
     var code = catalog; if (!code) { return; }
@@ -436,11 +480,11 @@
     var b = e.target.closest("button"); if (!b) { return; }
     catalog = b.dataset.c; $("q").value = "";
     $("cat-title").textContent = b.textContent.split(" · ")[0]; $("cat-count").textContent = "";
-    $("results").innerHTML = ""; $("find-note").textContent = "";
+    setResults(""); $("find-note").textContent = "";
     showCatalogMode(true); loadCatalog();
     document.querySelector("main").scrollTop = 0;
   });
-  $("cat-back").onclick = function () { catalog = null; showCatalogMode(false); $("results").innerHTML = ""; loadTonight(); };
+  $("cat-back").onclick = function () { catalog = null; showCatalogMode(false); setResults(""); loadTonight(); };
   $("cat-up").onchange = loadCatalog;
   $("cat-sort").addEventListener("click", function (e) {
     var b = e.target.closest("button"); if (!b) { return; }
@@ -448,9 +492,47 @@
     document.querySelectorAll("#cat-sort button").forEach(function (x) { x.classList.toggle("on", x === b); });
     loadCatalog();
   });
+  /* Near here: what is close to where the telescope points right now */
+  var nearRadius = 20;
+  function loadNear() {
+    var asked = nearRadius, stars = $("near-stars").checked;
+    api("/sn/near?radius=" + asked + "&stars=" + (stars ? "1" : "0")).then(function (r) {
+      if (group !== "near" || $("q").value || catalog || asked !== nearRadius) { return; }
+      if (!r.ready) {
+        fill([], "Set your observing site on the Setup tab first.");
+      } else if (!r.fixed) {
+        fill([], r.status === "lost"
+          ? "StarNudge has lost the stars. Hold still on open sky, and this list fills in when it locks on."
+          : "StarNudge needs to see stars first. Point at open sky and hold still, and this list fills in when it locks on.");
+      } else {
+        fill(r.objects, "Nothing bright within " + r.radius + "° of where you are pointing. Try a wider circle" +
+          (stars ? "." : ", or tick Stars too."));
+        if (r.objects.length) {
+          $("find-note").textContent = (r.const ? "Pointing in " + r.const + ". " : "") +
+            "Nearest first. The arrow is the way to push.";
+        }
+        if (r.sun_up) {
+          $("find-note").textContent = "The Sun is up. Objects near it are hidden. Never point a telescope near the Sun.";
+        }
+      }
+    }).catch(function () {});
+  }
+  $("near-radius").addEventListener("click", function (e) {
+    var b = e.target.closest("button"); if (!b) { return; }
+    nearRadius = parseInt(b.dataset.r, 10);
+    document.querySelectorAll("#near-radius button").forEach(function (x) { x.classList.toggle("on", x === b); });
+    loadNear();
+  });
+  $("near-stars").onchange = loadNear;
+  /* The list follows the telescope: refresh it while it is on screen */
+  setInterval(function () {
+    if (tab === "find" && group === "near" && !catalog && !$("q").value && !document.hidden && !offline) { loadNear(); }
+  }, 5000);
   function loadTonight() {
+    $("near-bar").style.display = (group === "near" && !catalog) ? "flex" : "none";
+    if (group === "near") { loadNear(); return; }
     api("/sn/tonight?group=" + group).then(function (r) {
-      if ($("q").value || catalog) { return; }
+      if ($("q").value || catalog || group === "near") { return; }
       if (!r.ready) {
         fill([], "Set your observing site on the Setup tab to see what is up tonight. Search works without it.");
       } else {
@@ -471,6 +553,7 @@
     clearTimeout(searchTimer);
     var text = $("q").value.trim();
     if (!text) { loadTonight(); return; }
+    $("near-bar").style.display = "none";
     searchTimer = setTimeout(function () {
       api("/sn/search?q=" + encodeURIComponent(text)).then(function (r) {
         if ($("q").value.trim() === text) { fill(r.objects, "Nothing found for that."); }
@@ -496,13 +579,16 @@
     var a = Math.abs(v);
     return (a >= 10 ? a.toFixed(0) : a.toFixed(1)) + "°";
   }
-  function setMove(id, value, posArrow, negArrow, posWord, negWord) {
+  /* onTarget: the object is in the eyepiece. Each box then shows a tick and
+     what is left, not an order to keep turning: a small turn left over on
+     the base can still be well inside the target circle high in the sky. */
+  function setMove(id, value, posArrow, negArrow, posWord, negWord, onTarget) {
     var el = $(id);
     var arrow = el.querySelector(".arrow"), deg = el.querySelector(".deg"), word = el.querySelector(".word");
     if (value === null || value === undefined) {
       arrow.innerHTML = "&nbsp;"; deg.textContent = "--"; el.classList.remove("done"); return;
     }
-    var done = Math.abs(value) < 0.1;
+    var done = !!onTarget || Math.abs(value) < 0.1;
     el.classList.toggle("done", done);
     arrow.textContent = done ? "✓" : (value > 0 ? posArrow : negArrow);
     deg.textContent = fmtDeg(value);
@@ -516,14 +602,16 @@
     $("go-title").textContent = t.title;
     var sub = [t.name, t.type, t.const, t.mag !== null && t.mag !== undefined ? "mag " + t.mag : ""].filter(Boolean).join(" · ");
     $("go-sub").textContent = sub;
-    setMove("mv-az", t.d_az, "→", "←", "turn right", "turn left");
-    setMove("mv-alt", t.d_alt, "↑", "↓", "tilt up", "tilt down");
     var status = state.solve.status;
     var problem = state.health && !state.health.ok ? state.health.problem : null;
     /* Old numbers are shown dimmed and never as "on target" */
     var stale = offline || !!problem || status === "lost";
+    var onTarget = !!t.on_target && !stale;
+    setMove("mv-az", t.d_az, "→", "←", "turn right", "turn left", onTarget);
+    setMove("mv-alt", t.d_alt, "↑", "↓", "tilt up", "tilt down", onTarget);
     $("go-some").classList.toggle("stale", stale);
-    $("ontarget").style.display = (t.on_target && !stale) ? "block" : "none";
+    $("ontarget").style.display = onTarget ? "block" : "none";
+    showPicture(t);
     var msg;
     if (offline) {
       msg = "No connection to StarNudge. Check this phone is still on the StarNudge Wi-Fi.";
@@ -548,6 +636,17 @@
     }
     $("go-status").textContent = msg;
     drawBull(t);
+  }
+  /* The object's photograph, fetched once per target */
+  var picKey = null;
+  function showPicture(t) {
+    var want = t.image ? t.key : null;
+    $("obj-pic").style.display = want ? "block" : "none";
+    if (want === picKey) { return; }
+    picKey = want;
+    if (!want) { $("obj-img").removeAttribute("src"); return; }
+    $("obj-img").onerror = function () { $("obj-pic").style.display = "none"; };
+    $("obj-img").src = "/sn/object.jpg?key=" + encodeURIComponent(want);
   }
   function drawBull(t) {
     var c = $("bull"), g = c.getContext("2d"), w = c.width, mid = w / 2;
@@ -612,14 +711,7 @@
     if (focusOn) {
       api("/sn/focus").then(function (f) {
         if (!focusOn) { return; }
-        if (!f.available) { $("hfd").textContent = "--"; $("hfd-word").textContent = "No camera picture yet"; }
-        else if (f.hfd === null) {
-          $("hfd").textContent = "?.?";
-          $("hfd-word").textContent = f.too_defocused ? "Very out of focus: keep turning the lens" : "No star to measure in this frame";
-        } else {
-          $("hfd").textContent = f.hfd.toFixed(1);
-          $("hfd-word").textContent = "from " + f.stars + " star" + (f.stars === 1 ? "" : "s") + " · lower is sharper";
-        }
+        showFocus(f);
       }).catch(function () {});
     }
     if (alignOn && $("day").checked && Date.now() - dayPing > 30000) {
@@ -627,9 +719,46 @@
       api("/sn/camera/mode", { mode: "day" }).catch(function () {});
     }
   }
+  /* Two readouts, one rule: smaller is sharper. Far out of focus a star is a
+     wide disc, so the number is the disc's width. Once it is small enough to
+     measure as a star, the number is the star size. */
+  var focusHist = [];
+  function focusTrend(mode, value) {
+    if (focusHist.length && focusHist[0].mode !== mode) { focusHist = []; }
+    focusHist.push({ mode: mode, v: value });
+    if (focusHist.length > 6) { focusHist.shift(); }
+    if (focusHist.length < 4) { return ""; }
+    var n = focusHist.length;
+    var before = (focusHist[0].v + focusHist[1].v) / 2, now = (focusHist[n - 1].v + focusHist[n - 2].v) / 2;
+    if (now < before * 0.92) { return "Getting sharper: keep turning the same way"; }
+    if (now > before * 1.08) { return "Getting worse: turn the lens the other way"; }
+    return "";
+  }
+  function showFocus(f) {
+    var num = $("hfd"), unit = $("hfd-unit"), word = $("hfd-word"), trend = $("hfd-trend");
+    if (!f.available) {
+      num.textContent = "--"; unit.textContent = ""; word.textContent = "No camera picture yet"; trend.textContent = ""; focusHist = [];
+    } else if (f.blob !== null && f.blob !== undefined) {
+      num.textContent = f.blob; unit.textContent = "disc width";
+      word.textContent = f.blob_pct >= 40
+        ? "Very far out of focus, or the lens is seeing sky glow. Turn the lens several full turns and watch this number. If it never changes, aim at one bright star or a distant light."
+        : "Out of focus: the star is a disc this wide. Turn the lens to shrink it. A full turn at a time is fine until it is small.";
+      trend.textContent = focusTrend("blob", f.blob);
+    } else if (f.hfd === null) {
+      num.textContent = "?.?"; unit.textContent = "";
+      word.textContent = f.too_defocused ? "Very out of focus: keep turning the lens"
+        : "No star in this picture. Aim at a bright star. If the lens is far out, a star can be spread too thin to see: try a bright light across the yard.";
+      trend.textContent = ""; focusHist = [];
+    } else {
+      num.textContent = f.hfd.toFixed(1); unit.textContent = "star size";
+      word.textContent = "from " + f.stars + " star" + (f.stars === 1 ? "" : "s") + " · lower is sharper";
+      trend.textContent = focusTrend("star", f.hfd);
+    }
+  }
   function stopFocus() {
     if (!focusOn) { return; }
     focusOn = false; $("focus-cam").style.display = "none"; $("focus-toggle").textContent = "Start focus view";
+    focusHist = []; $("hfd-trend").textContent = ""; $("hfd-unit").textContent = "";
     $("hfd").textContent = "--"; $("hfd-word").textContent = "Open this section to start";
   }
   function stopAlign() {
