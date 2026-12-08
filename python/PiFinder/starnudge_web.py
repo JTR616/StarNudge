@@ -21,14 +21,16 @@ interface. This module adds that interface to PiFinder's web server:
 * ``/sn/camera/mode`` daylight / night exposure, for daytime alignment
 * ``/sn/align``      tell the finder where the telescope is pointing in the frame
 * ``/sn/power``      clean shutdown / restart
+* ``/sn/sensor``     motion sensor: status, and switching it on or off
 
 It is registered from ``Server.__init__`` the same way ``api_extensions`` is,
 and keeps its hands off the rest of the server. Everything runs in the web
 server process, so the object search reads the SQLite database directly
 instead of the in-memory catalogs (which live in the main process).
 
-None of these routes need the web password: the device serves its own open
-Wi-Fi network at the eyepiece, and nothing here changes system settings.
+None of these routes need the web password: the device serves its own
+Wi-Fi network at the eyepiece, and nothing here changes system settings. The
+one setting they do change is whether the motion sensor is used.
 """
 
 import contextlib
@@ -46,7 +48,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from flask import Response, redirect, request
 
-from PiFinder import calc_utils, config, starnudge, utils
+from PiFinder import calc_utils, config, starnudge, starnudge_imu, utils
 from PiFinder.calc_utils import sf_utils
 from PiFinder.obj_types import OBJ_TYPES
 
@@ -491,6 +493,7 @@ class StarNudgeWeb:
             cached = {
                 "screen_direction": cfg.get_option("screen_direction"),
                 "pushto_az_arrows": cfg.get_option("pushto_az_arrows", "Default"),
+                "imu_type": cfg.get_option("imu_type", "pi"),
             }
             self._options = (time.time(), cached)
         return cached.get(name, default)
@@ -1372,6 +1375,31 @@ class StarNudgeWeb:
             raise ValueError("Unknown power action")
         return {"action": action}
 
+    def sensor(self) -> Dict:
+        """The motion sensor, for the Setup tab: off, settling, missing,
+        learning its mounting, or ready."""
+        enabled = self._option("imu_type", "pi") != "none"
+        has_sample = False
+        if enabled:
+            try:
+                has_sample = self.shared_state.imu() is not None
+            except Exception:  # noqa: BLE001 - a dead manager is "no reading"
+                has_sample = False
+        uptime = time.time() - self._started
+        report = starnudge_imu.sensor_report(enabled, has_sample, uptime)
+        report["uptime"] = round(uptime, 1)
+        return report
+
+    def set_sensor(self, on: bool) -> Dict:
+        """Switch the motion sensor on or off. The sensor is read by its own
+        process, chosen when the software starts, so the software restarts
+        (not the whole device)."""
+        on = bool(on)
+        config.Config().set_option("imu_type", "pi" if on else "none")
+        self._options = (0.0, {})
+        threading.Timer(1.0, utils.get_sys_utils().restart_pifinder).start()
+        return {"on": on, "restarting": True}
+
     def align(self, x: float, y: float, snap: bool) -> Dict:
         """Record that the telescope is centred on frame pixel (x, y)."""
         x, y = float(x), float(y)
@@ -1545,6 +1573,15 @@ def register_starnudge_routes(app, server_instance) -> StarNudgeWeb:
     @app.route("/sn/power", methods=["POST"])
     def sn_power():
         return _guard(lambda: web.power(_body().get("action")))
+
+    @app.route("/sn/sensor", methods=["GET", "POST"])
+    def sn_sensor():
+        if request.method == "POST":
+            body = _body()
+            if not isinstance(body.get("on"), bool):
+                return _json({"error": "Say on: true or on: false"}, 400)
+            return _guard(lambda: web.set_sensor(body["on"]))
+        return _guard(web.sensor)
 
     @app.route("/sn/align", methods=["POST"])
     def sn_align():

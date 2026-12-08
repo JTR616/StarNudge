@@ -31,14 +31,23 @@ What StarNudge changes (branch `starnudge`):
 * **Recovers by itself.** systemd restarts the software if it crashes, is
   killed for memory, or its web server dies; a damaged `config.json` is moved
   aside and the device starts on defaults.
-* **Motion sensor off by default** (`"imu_type": "none"`). The BNO055's
-  mounting in this case has no entry in PiFinder's IMU-to-camera table, so its
-  dead-reckoning between solves cannot be trusted yet. Set `"imu_type": "pi"`
-  in `~/PiFinder_data/config.json` once the mapping has been confirmed.
+* **Motion sensor, switched on from the phone page** (Setup tab; off by
+  default, `"imu_type": "none"`). Two things are handled that a PiFinder does
+  not need (`python/PiFinder/starnudge_imu.py`):
+  * *Mounting is learned, not assumed.* This case has no entry in PiFinder's
+    IMU-to-camera table, and a home build may have the sensor or camera fitted
+    another way round. With `"imu_mount": "auto"` the mounting is worked out
+    from the telescope's own moves between plate solves, and dead-reckoning
+    stays off until it is known, so a wrong guess can never move the pointing
+    the wrong way. It is remembered in `~/PiFinder_data/starnudge_imu_mount.json`.
+  * *Bad reads are repaired.* The BNO055 on a Pi's I2C bus returns the first
+    bit of a byte wrong in roughly one reading in four (measured at the stock
+    10 kHz). With `"imu_read_check": true` those are put right or re-read
+    before use.
 
 All of it is switched by options in `default_config.json` (`gps_type`,
-`keyboard_type`, `imu_type`, `excluded_catalogs`, `preload_ui`,
-`starnudge_home`).
+`keyboard_type`, `imu_type`, `imu_mount`, `imu_read_check`, `excluded_catalogs`,
+`preload_ui`, `starnudge_home`).
 
 **Install** on a Pi already running a PiFinder SD card image, with the Pi on a
 Wi-Fi network that has internet:

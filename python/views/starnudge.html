@@ -245,6 +245,14 @@
       </div>
     </div>
 
+    <h2>Motion sensor</h2>
+    <div class="panel">
+      <p class="note">With the sensor on, the arrows keep moving while you push the telescope, instead of waiting for the camera to lock on again.</p>
+      <div class="toggle"><input type="checkbox" id="imu-on"><span>Use the motion sensor</span></div>
+      <p class="note" id="imu-note">Checking the sensor.</p>
+      <p class="note" id="imu-detail" style="display:none"></p>
+    </div>
+
     <h2>Power</h2>
     <div class="panel">
       <p class="note" id="power-note">Always shut down here before unplugging. Pulling the plug while it is running can corrupt the memory card.</p>
@@ -318,7 +326,7 @@
       b.classList.toggle("on", b.dataset.tab === name);
     });
     if (name !== "setup") { stopFocus(); stopAlign(); }
-    if (name === "setup") { loadSites(); }
+    if (name === "setup") { loadSites(); loadSensor(); }
     if (name === "find") { refreshFind(); }
     schedulePoll(0);
   }
@@ -858,6 +866,71 @@
       navigator.sendBeacon("/sn/camera/mode", new Blob([JSON.stringify({ mode: "night" })], { type: "application/json" }));
     }
   });
+
+  /* ---------- motion sensor ---------- */
+  var imuWait = null;   // { on: wanted state, since: ms } while the software restarts
+  function imuText(r) {
+    if (r.state === "off") {
+      return ["Off. The arrows update each time the camera locks on, about once a second.", ""];
+    }
+    if (r.state === "missing") {
+      return ["The sensor did not answer. Check its cable at both ends, then switch this off and on again.", "warn"];
+    }
+    if (r.state === "settling") {
+      return ["On. Waiting for the sensor to settle: leave the StarNudge still for a few seconds.", ""];
+    }
+    if (r.state === "learning") {
+      return ["On, and learning how the sensor is fitted. Under the stars, let it lock on, move the telescope to another " +
+        "part of the sky and let it lock on again. Do that a few times, up and down as well as sideways. Until it has " +
+        "learned, the arrows work as before. Moves seen so far: " + (r.moves || 0) + ".", ""];
+    }
+    return ["Working. The arrows keep moving while you push the telescope.", ""];
+  }
+  function showSensor(r) {
+    var box = $("imu-on"), note = $("imu-note"), detail = $("imu-detail");
+    if (imuWait) {
+      var waited = Date.now() - imuWait.since;
+      /* The software has restarted once its own clock is younger than our wait */
+      if (r && r.on === imuWait.on && r.uptime * 1000 < waited) { imuWait = null; }
+      else if (waited > 150000) {
+        imuWait = null;
+        note.textContent = "It has not restarted. Use Restart below, then look here again."; note.className = "note warn";
+        box.disabled = false; return;
+      } else {
+        note.textContent = "Restarting the StarNudge software. This takes about a minute."; note.className = "note warn";
+        detail.style.display = "none"; box.disabled = true; return;
+      }
+    }
+    if (!r) { return; }
+    box.disabled = false; box.checked = !!r.on;
+    var text = imuText(r);
+    note.textContent = text[0]; note.className = "note" + (text[1] ? " " + text[1] : "");
+    var bits = [];
+    if (r.mount) { bits.push("Fitted: " + r.mount); }
+    if (r.read_checks) {
+      bits.push("readings put right: " + r.read_checks.repaired_pct + "%");
+      if (r.read_checks.dropped_pct > 0) { bits.push("thrown away: " + r.read_checks.dropped_pct + "%"); }
+    }
+    var line = bits.join(" · ");
+    detail.textContent = line.charAt(0).toUpperCase() + line.slice(1); detail.style.display = bits.length ? "" : "none";
+  }
+  function loadSensor() {
+    api("/sn/sensor", undefined, 8000).then(showSensor).catch(function () { showSensor(null); });
+  }
+  $("imu-on").onchange = function () {
+    var on = $("imu-on").checked;
+    var ask = on
+      ? "Turn the motion sensor on? The StarNudge software restarts, which takes about a minute."
+      : "Turn the motion sensor off? The StarNudge software restarts, which takes about a minute.";
+    if (!window.confirm(ask)) { $("imu-on").checked = !on; return; }
+    api("/sn/sensor", { on: on }).then(function () {
+      imuWait = { on: on, since: Date.now() }; showSensor(null);
+    }).catch(function (err) {
+      $("imu-on").checked = !on;
+      $("imu-note").textContent = err.message; $("imu-note").className = "note warn";
+    });
+  };
+  setInterval(function () { if (tab === "setup" && !document.hidden) { loadSensor(); } }, 4000);
 
   /* ---------- power ---------- */
   function power(action, question, done) {

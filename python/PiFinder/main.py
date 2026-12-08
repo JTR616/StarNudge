@@ -1330,11 +1330,9 @@ if __name__ == "__main__":
 
         cfg = config.Config()
         if cfg.get_option("imu_type", "pi") == "none":
-            # StarNudge: run on camera solves alone. The motion sensor's
-            # mounting inside this enclosure has no entry in the
-            # imu-to-camera table (ImuDeadReckoning._q_imu2cam), so its
-            # dead-reckoning would move the pointing the wrong way between
-            # solves. Set "imu_type": "pi" once that mapping is confirmed.
+            # StarNudge: run on camera solves alone. The motion sensor is
+            # switched on from the phone page's Setup tab ("imu_type": "pi");
+            # its mounting is then learned from use (starnudge_imu.py).
             rlogger.warning("imu_type is 'none': motion sensor not used")
             imu = importlib.import_module("PiFinder.imu_fake")
         else:

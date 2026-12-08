@@ -9,6 +9,7 @@ the form it expects.
 """
 
 import datetime
+import time
 
 import numpy as np
 import pytest
@@ -1104,3 +1105,124 @@ def test_an_empty_sky_has_neither_star_nor_disc(sn):
     reading = sn.client.get("/sn/focus").get_json()
     assert reading["hfd"] is None and reading["blob"] is None
     assert reading["too_defocused"] is False
+
+
+# --------------------------------------------------------------------------- #
+# Motion sensor
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def sensor_kit(sn, monkeypatch, tmp_path):
+    """The web kit with the sensor's status files and the restart captured."""
+    from PiFinder import starnudge_imu
+
+    monkeypatch.setattr(starnudge_imu, "SENSOR_STATUS_PATH", tmp_path / "sensor.json")
+    monkeypatch.setattr(starnudge_imu, "MOUNT_STATUS_PATH", tmp_path / "mount.json")
+    sn.restarts = []
+
+    class SysUtils:
+        @staticmethod
+        def restart_pifinder():
+            sn.restarts.append("software")
+
+        @staticmethod
+        def restart_system():
+            sn.restarts.append("device")
+
+    class Now:
+        """Run the delayed restart straight away."""
+
+        def __init__(self, delay, func):
+            self.func = func
+
+        def start(self):
+            self.func()
+
+    monkeypatch.setattr(starnudge_web.utils, "get_sys_utils", lambda: SysUtils)
+    monkeypatch.setattr(starnudge_web.threading, "Timer", Now)
+    sn.imu_files = starnudge_imu
+    return sn
+
+
+def sensor_state(kit):
+    kit.web._options = (0.0, {})  # do not wait out the settings cache
+    return kit.client.get("/sn/sensor").get_json()
+
+
+@pytest.mark.unit
+def test_the_motion_sensor_is_off_until_asked_for(sensor_kit):
+    report = sensor_state(sensor_kit)
+    assert report["on"] is False and report["state"] == "off"
+    assert sensor_kit.restarts == []
+
+
+@pytest.mark.unit
+def test_switching_the_sensor_on_saves_the_setting_and_restarts_the_software(
+    sensor_kit,
+):
+    answer = sensor_kit.client.post("/sn/sensor", json={"on": True})
+    assert answer.status_code == 200 and answer.get_json() == {
+        "on": True,
+        "restarting": True,
+    }
+    assert config.Config().get_option("imu_type") == "pi"
+    assert sensor_kit.restarts == [
+        "software"
+    ], "the software restarts, not the whole device"
+    assert sensor_state(sensor_kit)["on"] is True
+
+    sensor_kit.client.post("/sn/sensor", json={"on": False})
+    assert config.Config().get_option("imu_type") == "none"
+    assert sensor_kit.restarts == ["software", "software"]
+    assert sensor_state(sensor_kit)["state"] == "off"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("body", [{}, {"on": "yes"}, {"on": 1}, {"off": True}])
+def test_a_malformed_sensor_request_changes_nothing(sensor_kit, body):
+    assert sensor_kit.client.post("/sn/sensor", json=body).status_code == 400
+    assert config.Config().get_option("imu_type") == "none"
+    assert sensor_kit.restarts == []
+
+
+@pytest.mark.unit
+def test_the_sensor_status_follows_what_the_device_reports(sensor_kit):
+    files = sensor_kit.imu_files
+    sensor_kit.client.post("/sn/sensor", json={"on": True})
+    # Switched on, nothing published yet
+    assert sensor_state(sensor_kit)["state"] == "settling"
+    # The sensor never answered
+    files.report_sensor_missing("No I2C device at address: 0x28")
+    assert sensor_state(sensor_kit)["state"] == "missing"
+    # It answers and readings arrive, but the mounting is not known yet
+    files.write_json(
+        files.SENSOR_STATUS_PATH,
+        {
+            "found": True,
+            "reads": 1000,
+            "repaired": 230,
+            "dropped": 0,
+            "time": time.time(),
+        },
+    )
+    sensor_kit.state.imu = lambda: object()
+    report = sensor_state(sensor_kit)
+    assert report["state"] == "learning" and report["mount"] is None
+    assert report["read_checks"]["repaired_pct"] == 23.0
+    # Two moves later it has been learned
+    files.write_json(
+        files.MOUNT_STATUS_PATH,
+        {"state": "ready", "mount": "-y+z-x", "moves": 3, "time": time.time()},
+    )
+    report = sensor_state(sensor_kit)
+    assert (
+        report["state"] == "ready"
+        and report["mount"] == "-y+z-x"
+        and report["moves"] == 3
+    )
+    assert report["uptime"] >= 0
+
+
+@pytest.mark.unit
+def test_the_page_has_the_sensor_switch(sn):
+    page = sn.client.get("/go").get_data(as_text=True)
+    assert 'id="imu-on"' in page and "Motion sensor" in page

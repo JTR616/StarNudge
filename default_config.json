@@ -25,6 +25,8 @@
     "gps_baud_rate": 9600,
     "keyboard_type": "none",
     "imu_type": "none",
+    "imu_mount": "auto",
+    "imu_read_check": true,
     "excluded_catalogs": ["WDS"],
     "preload_ui": false,
     "starnudge_home": true,

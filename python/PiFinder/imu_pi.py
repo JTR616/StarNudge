@@ -59,6 +59,16 @@ class Imu:
         # sample on a bus the BNO055 is sensitive about, and only useful
         # for telemetry analysis.
         self._raw_telemetry = bool(cfg.get_option("telemetry_raw_imu", False))
+        # StarNudge: confirm or repair readings that arrive with a wrong bit
+        # (see starnudge_imu.py). Off unless the config asks for it, so a
+        # stock PiFinder reads the sensor exactly as before.
+        self._read_check = None
+        if cfg.get_option("imu_read_check", False):
+            from PiFinder import starnudge_imu
+
+            self._read_check = starnudge_imu.QuaternionReadCheck(
+                status_path=starnudge_imu.SENSOR_STATUS_PATH
+            )
         imu_threshold_scale = cfg.get_option("imu_threshold_scale", 1)
         self.__moving_threshold = (
             0.0005 * imu_threshold_scale,
@@ -80,12 +90,30 @@ class Imu:
         self.last_sample_time = time.time()
 
         # Throw out non-calibrated data
-        self.calibration = self.sensor.calibration_status[1]
+        if self._read_check is None:
+            self.calibration = self.sensor.calibration_status[1]
+        else:
+            try:
+                self.calibration = self.sensor.calibration_status[1]
+            except (OSError, RuntimeError):
+                # StarNudge: one failed read must not end the sensor process
+                self._read_check.bus_error()
+                return
         if self.calibration == 0:
             logger.warning("NOIMU CAL")
             return True
         # adafruit_bno055 uses quaternion convention (w, x, y, z)
-        quat = self.sensor.quaternion
+        if self._read_check is None:
+            quat = self.sensor.quaternion
+        else:
+            try:
+                quat = self.sensor.quaternion
+            except (OSError, RuntimeError):
+                self._read_check.bus_error()
+                return
+            quat = self._read_check.check(quat, lambda: self.sensor.quaternion)
+            if quat is None:
+                return
         if quat[0] is None:
             logger.warning("IMU: Failed to get sensor values")
             return
@@ -170,11 +198,29 @@ def imu_monitor(shared_state, console_queue, log_queue):
     MultiprocLogging.configurer(log_queue)
     logger.debug("Starting IMU")
     imu = None
+    # StarNudge: the sensor's identity is itself read over the bus that
+    # misreads, so a single failed start is not proof that it is missing.
+    attempts = 3 if config.Config().get_option("imu_read_check", False) else 1
     try:
-        imu = Imu()
+        for attempt in range(attempts):
+            try:
+                imu = Imu()
+                break
+            except Exception:
+                if attempt == attempts - 1:
+                    raise
+                logger.warning("IMU did not start, trying again")
+                time.sleep(0.5)
     except Exception as e:
         logger.error(f"Error starting phyiscal IMU : {e}")
         logger.error("Falling back to fake IMU")
+        try:
+            # StarNudge: let the phone page say the sensor did not answer
+            from PiFinder import starnudge_imu
+
+            starnudge_imu.report_sensor_missing(e)
+        except Exception:  # noqa: BLE001 - reporting must not stop start-up
+            pass
         console_queue.put("IMU: Error starting physical IMU, using fake IMU")
         console_queue.put("DEGRADED_OPS IMU")
         from PiFinder.imu_fake import Imu as ImuFake

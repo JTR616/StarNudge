@@ -238,6 +238,20 @@ def integrator(
         # (camera, aligned) pair at each successful plate-solve.
         idr = ImuDeadReckoning(screen_direction)
 
+        # StarNudge ("imu_mount": "auto"): this case is not in the table
+        # above, so the sensor's mounting is learned from the telescope's own
+        # moves, and dead-reckoning waits until it is known. Without the
+        # option, PiFinder's table is used exactly as before.
+        mount_learner = None
+        if cfg.get_option("imu_mount") == "auto":
+            from PiFinder import starnudge_imu
+
+            mount_learner = starnudge_imu.MountLearner(
+                status_path=starnudge_imu.MOUNT_STATUS_PATH
+            )
+            if mount_learner.ready:
+                idr.q_imu2cam = mount_learner.q_imu2cam
+
         # Long-lived estimate. `solve` cells == anchor; `estimate` cells
         # are what consumers read. Empty until the first successful solve.
         estimate = PointingEstimate()
@@ -299,6 +313,14 @@ def integrator(
                 # nobody here is looking through.
                 if not telemetry.replaying:
                     lens_self_heal.observe(solve_result)
+                    if mount_learner is not None and mount_learner.observe(
+                        solve_result.camera.as_radecroll(),
+                        solve_result.imu_anchor,
+                        solve_result.last_solve_success,
+                    ):
+                        # Learned (or corrected): use it from this solve on
+                        idr.q_imu2cam = mount_learner.q_imu2cam
+                        idr.reset()
                 estimate = _apply_successful_solve(estimate, solve_result, idr)
                 pointing_updated = True
             elif isinstance(solve_result, FailedSolve):
@@ -339,6 +361,7 @@ def integrator(
                 and not pointing_updated
                 and idr.is_initialized()
                 and estimate.imu_anchor is not None
+                and (mount_learner is None or mount_learner.ready)
             ):
                 if _advance_with_imu(estimate, idr, imu):
                     pointing_updated = True
