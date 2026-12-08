@@ -864,6 +864,108 @@ def test_near_here_never_offers_anything_beside_the_sun(sn):
     assert listing["sun_up"] is True and listing["objects"] == []
 
 
+def deep_sky(listing):
+    return [
+        obj
+        for obj in listing["objects"]
+        if obj["type_code"] != "Pla"
+        and obj["type_code"] not in starnudge_web._STAR_TYPES
+    ]
+
+
+@pytest.mark.unit
+def test_near_here_hides_faint_objects_unless_asked(sn):
+    located(sn)
+    estimate = pointing_at(M31_RA, M31_DEC, "CAM", fix_age=0.5)
+    everything = near(sn, estimate, "?mag=any")
+    default = near(sn, estimate)
+    assert everything["mag"] is None and everything["hidden"] == 0
+    assert default["mag"] == 9.0
+    # The default is the suburban limit: nothing fainter than magnitude 9
+    assert all(
+        obj["mag"] is not None and obj["mag"] <= 9.0 for obj in deep_sky(default)
+    )
+    faint = [
+        obj for obj in deep_sky(everything) if obj["mag"] is None or obj["mag"] > 9.0
+    ]
+    assert faint, "M 76 (mag 10.1) is within 20 degrees of M31"
+    assert "M 76" in [obj["title"] for obj in faint]
+    assert default["hidden"] == len(faint)
+    assert len(default["objects"]) == len(everything["objects"]) - len(faint)
+    # What is left is the same list in the same order
+    kept = [obj["title"] for obj in everything["objects"] if obj not in faint]
+    assert [obj["title"] for obj in default["objects"]] == kept
+    assert {"M 31", "M 32", "M 110", "M 33"} <= set(kept)
+
+
+@pytest.mark.unit
+def test_near_here_city_limit_is_stricter(sn):
+    located(sn)
+    estimate = pointing_at(M31_RA, M31_DEC, "CAM", fix_age=0.5)
+    suburb = near(sn, estimate, "?mag=9")
+    city = near(sn, estimate, "?mag=7")
+    assert city["mag"] == 7.0
+    assert all(obj["mag"] <= 7.0 for obj in deep_sky(city))
+    titles = [obj["title"] for obj in city["objects"]]
+    assert "M 31" in titles and "M 32" not in titles  # M 32 is magnitude 8.1
+    assert city["hidden"] > suburb["hidden"]
+    assert (
+        len(city["objects"]) + city["hidden"]
+        == len(suburb["objects"]) + suburb["hidden"]
+    )
+
+
+@pytest.mark.unit
+def test_near_here_limit_never_hides_stars_or_planets(sn):
+    located(sn)
+    estimate = pointing_at(M31_RA, M31_DEC, "CAM", fix_age=0.5)
+    stars_any = [
+        obj["title"]
+        for obj in near(sn, estimate, "?stars=1&mag=any")["objects"]
+        if obj["type_code"] in starnudge_web._STAR_TYPES
+    ]
+    stars_city = [
+        obj["title"]
+        for obj in near(sn, estimate, "?stars=1&mag=7")["objects"]
+        if obj["type_code"] in starnudge_web._STAR_TYPES
+    ]
+    assert stars_any and stars_city == stars_any
+    # A planet with no magnitude worked out is still listed
+    high = [p for p in sn.web._planets(NIGHT).values() if p["alt"] >= 20.0]
+    assert high, "at least one planet is well up at the test time"
+    planet = high[0]
+    name = planet["key"].split(":")[1]
+    sn.web._planets = lambda dt: {name: dict(planet, mag=None)}
+    here = near(
+        sn, pointing_at(planet["ra"], planet["dec"], "CAM", fix_age=0.5), "?mag=7"
+    )
+    assert planet["title"] in [obj["title"] for obj in here["objects"]]
+
+
+@pytest.mark.unit
+def test_near_here_limit_hides_objects_with_no_listed_brightness(sn):
+    located(sn)
+    estimate = pointing_at(M31_RA, M31_DEC, "CAM", fix_age=0.5)
+    real = sn.web.finder.showpieces()
+    m31 = next(obj for obj in real if obj["title"] == "M 31")
+    sn.web.finder.showpieces = lambda: [dict(m31, mag=None)]
+    assert near(sn, estimate)["objects"] == [] and near(sn, estimate)["hidden"] == 1
+    shown = near(sn, estimate, "?mag=any")
+    assert [obj["title"] for obj in shown["objects"]] == ["M 31"]
+
+
+@pytest.mark.unit
+def test_near_here_limit_is_one_of_the_offered_ones(sn):
+    located(sn)
+    estimate = pointing_at(M31_RA, M31_DEC, "CAM", fix_age=0.5)
+    assert near(sn, estimate, "?mag=ANY")["mag"] is None
+    for odd in ("?mag=", "?mag=3", "?mag=bright", "?mag=-1", "?mag=nan"):
+        assert near(sn, estimate, odd)["mag"] == 9.0
+    # Called directly, no limit means no limit
+    sn.state.solution = lambda: estimate
+    assert sn.web.near(mag=None)["mag"] is None
+
+
 # --------------------------------------------------------------------------- #
 # Object photographs
 # --------------------------------------------------------------------------- #

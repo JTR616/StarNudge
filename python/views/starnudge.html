@@ -50,6 +50,9 @@
   #cat-bar, #near-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 8px; }
   #cat-bar .filters, #near-bar .filters { padding: 0; }
   #near-bar .toggle { margin: 0; white-space: nowrap; }
+  #near-bar { flex-wrap: wrap; }
+  #near-mag { flex: 0 0 100%; display: flex; align-items: center; gap: 8px; }
+  #near-mag .lbl { font-size: 13px; color: var(--dim); white-space: nowrap; }
   ul.list li .alt .way { font-size: 20px; color: var(--bright); margin-right: 4px; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .1em; color: var(--dim);
     margin: 20px 0 8px; font-weight: 600; }
@@ -139,6 +142,12 @@
         <button class="chip" data-r="40">40&deg;</button>
       </div>
       <label class="toggle"><input type="checkbox" id="near-stars"> Stars too</label>
+      <div class="filters" id="near-mag">
+        <span class="lbl">Brightness</span>
+        <button class="chip" data-m="any">Any</button>
+        <button class="chip on" data-m="9">Mag 9</button>
+        <button class="chip" data-m="7">Mag 7</button>
+      </div>
     </div>
     <div id="cat-home" style="display:none">
       <h2 style="margin-top:12px">Browse a catalog</h2>
@@ -400,7 +409,11 @@
   function rowHtml(o) {
     var bits = [];
     if (o.name) { bits.push(esc(o.name)); }
-    var meta = [o.type, o.const, o.mag !== null && o.mag !== undefined ? "mag " + o.mag : ""].filter(Boolean).join(" · ");
+    var mag = o.mag !== null && o.mag !== undefined ? "mag " + o.mag : "";
+    /* Near here filters on brightness, so there it leads the line: a long
+       name must not push it off the end of the row. */
+    var near = o.sep !== null && o.sep !== undefined;
+    var meta = (near ? [mag, o.type, o.const] : [o.type, o.const, mag]).filter(Boolean).join(" · ");
     if (meta) { bits.push(esc(meta)); }
     var alt = "";
     if (o.sep !== null && o.sep !== undefined) {
@@ -494,10 +507,26 @@
   });
   /* Near here: what is close to where the telescope points right now */
   var nearRadius = 20;
+  /* Brightness limit for skies that are not dark: "9" keeps magnitude 9 and
+     brighter. Kept on this phone, so it is still set next time. */
+  var nearMag = "9";
+  try {
+    var savedMag = window.localStorage.getItem("sn-near-mag");
+    if (savedMag === "any" || savedMag === "9" || savedMag === "7") { nearMag = savedMag; }
+  } catch (e) { /* private browsing: just use the default */ }
+  function showNearMag() {
+    document.querySelectorAll("#near-mag button").forEach(function (x) {
+      x.classList.toggle("on", x.dataset.m === nearMag);
+    });
+  }
+  showNearMag();
+  function hiddenText(n) {
+    return n + (n === 1 ? " fainter object is" : " fainter objects are") + " hidden";
+  }
   function loadNear() {
-    var asked = nearRadius, stars = $("near-stars").checked;
-    api("/sn/near?radius=" + asked + "&stars=" + (stars ? "1" : "0")).then(function (r) {
-      if (group !== "near" || $("q").value || catalog || asked !== nearRadius) { return; }
+    var asked = nearRadius, askedMag = nearMag, stars = $("near-stars").checked;
+    api("/sn/near?radius=" + asked + "&stars=" + (stars ? "1" : "0") + "&mag=" + askedMag).then(function (r) {
+      if (group !== "near" || $("q").value || catalog || asked !== nearRadius || askedMag !== nearMag) { return; }
       if (!r.ready) {
         fill([], "Set your observing site on the Setup tab first.");
       } else if (!r.fixed) {
@@ -505,11 +534,15 @@
           ? "StarNudge has lost the stars. Hold still on open sky, and this list fills in when it locks on."
           : "StarNudge needs to see stars first. Point at open sky and hold still, and this list fills in when it locks on.");
       } else {
-        fill(r.objects, "Nothing bright within " + r.radius + "° of where you are pointing. Try a wider circle" +
-          (stars ? "." : ", or tick Stars too."));
+        fill(r.objects, r.hidden
+          ? "Nothing as bright as magnitude " + r.mag + " within " + r.radius + "° of where you are pointing. " +
+            hiddenText(r.hidden) + ": tap Any to show them."
+          : "Nothing bright within " + r.radius + "° of where you are pointing. Try a wider circle" +
+            (stars ? "." : ", or tick Stars too."));
         if (r.objects.length) {
           $("find-note").textContent = (r.const ? "Pointing in " + r.const + ". " : "") +
-            "Nearest first. The arrow is the way to push.";
+            "Nearest first. The arrow is the way to push." +
+            (r.hidden ? " " + hiddenText(r.hidden) + "." : "");
         }
         if (r.sun_up) {
           $("find-note").textContent = "The Sun is up. Objects near it are hidden. Never point a telescope near the Sun.";
@@ -521,6 +554,13 @@
     var b = e.target.closest("button"); if (!b) { return; }
     nearRadius = parseInt(b.dataset.r, 10);
     document.querySelectorAll("#near-radius button").forEach(function (x) { x.classList.toggle("on", x === b); });
+    loadNear();
+  });
+  $("near-mag").addEventListener("click", function (e) {
+    var b = e.target.closest("button"); if (!b) { return; }
+    nearMag = b.dataset.m;
+    try { window.localStorage.setItem("sn-near-mag", nearMag); } catch (err) { /* not kept; still applies now */ }
+    showNearMag();
     loadNear();
   });
   $("near-stars").onchange = loadNear;

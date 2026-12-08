@@ -133,6 +133,11 @@ _NEAR_DEFAULT_RADIUS = 20.0
 _NEAR_MIN_ALT = 10.0
 _NEAR_LIMIT = 40
 _STAR_TYPES = {"*", "D*", "***"}
+# Brightness limits offered for Near here, for skies that are not dark.
+# Magnitude runs backwards: a limit of 9 keeps magnitude 9 and brighter.
+_NEAR_MAG_LIMITS = (9.0, 7.0)
+_NEAR_DEFAULT_MAG: Optional[float] = 9.0
+_NEAR_MAG_ANY = "any"
 # Object photographs are sent to the phone no larger than this, in pixels.
 _OBJECT_IMAGE_SIZE = 512
 # A bright patch wider than this many pixels is a badly defocused star, not
@@ -1016,24 +1021,51 @@ class StarNudgeWeb:
         visible.sort(key=brightness)
         return {"ready": True, "sun_up": sun is not None, "objects": visible[:60]}
 
-    def near(self, radius: float = _NEAR_DEFAULT_RADIUS, stars: bool = False) -> Dict:
+    @staticmethod
+    def _near_mag_limit(value: Any) -> Optional[float]:
+        """The brightness limit asked for: one of the offered limits, None
+        for no limit ("any"), or the default when the value is anything else."""
+        if value is None:
+            return None
+        if isinstance(value, str) and value.strip().lower() == _NEAR_MAG_ANY:
+            return None
+        try:
+            limit = float(value)
+        except (TypeError, ValueError):
+            return _NEAR_DEFAULT_MAG
+        return limit if limit in _NEAR_MAG_LIMITS else _NEAR_DEFAULT_MAG
+
+    def near(
+        self,
+        radius: float = _NEAR_DEFAULT_RADIUS,
+        stars: bool = False,
+        mag: Any = _NEAR_DEFAULT_MAG,
+    ) -> Dict:
         """Showpiece objects close to where the telescope points right now,
         nearest first.
 
         Built for a sky that is only partly clear: aim at the open patch and
         ask what is in it. Needs a current pointing fix; an old position is
-        never used, because the list would describe somewhere else."""
+        never used, because the list would describe somewhere else.
+
+        ``mag`` hides deep-sky objects fainter than the limit (and those with
+        no listed magnitude), for skies that are not dark. Planets, the Moon
+        and stars are never hidden by it. ``hidden`` in the answer counts what
+        the limit removed, so the page can say so."""
         try:
             radius = float(radius)
         except (TypeError, ValueError):
             radius = _NEAR_DEFAULT_RADIUS
         if radius not in _NEAR_RADII:
             radius = _NEAR_DEFAULT_RADIUS
+        mag_limit = self._near_mag_limit(mag)
         out: Dict[str, Any] = {
             "ready": False,
             "fixed": False,
             "status": "none",
             "radius": radius,
+            "mag": mag_limit,
+            "hidden": 0,
             "const": "",
             "sun_up": False,
             "objects": [],
@@ -1075,6 +1107,14 @@ class StarNudgeWeb:
                 continue
             obj = self._with_altaz(record, dt, True)
             if obj.get("alt") is None or obj["alt"] < _NEAR_MIN_ALT:
+                continue
+            if (
+                mag_limit is not None
+                and record["type_code"] != "Pla"
+                and record["type_code"] not in _STAR_TYPES
+                and (record.get("mag") is None or record["mag"] > mag_limit)
+            ):
+                out["hidden"] += 1
                 continue
             obj["sep"] = round(sep, 1)
             # Which way to push, as the Go tab would show it
@@ -1448,6 +1488,7 @@ def register_starnudge_routes(app, server_instance) -> StarNudgeWeb:
             lambda: web.near(
                 request.args.get("radius", _NEAR_DEFAULT_RADIUS),
                 stars=request.args.get("stars", "0") == "1",
+                mag=request.args.get("mag", _NEAR_DEFAULT_MAG),
             )
         )
 
