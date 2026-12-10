@@ -32,12 +32,31 @@ What StarNudge changes (branch `starnudge`):
 * **Wi-Fi network `StarNudgeAP`** (WPA2, password `starnudge`; change it in
   `/etc/hostapd/hostapd.conf`), **network name `starnudge`.**
 
-* **Honest status.** The phone page shows a position as current only while
-  fresh solves keep arriving; an old one is dimmed and labelled with its age,
-  and a camera or solver that has stopped is reported with a prompt to restart.
+* **Honest status.** The phone page says "Locked on" only while fresh solves
+  keep arriving. About 2 seconds after the last good one it says "Checking"
+  (numbers still shown, no ON TARGET); after 5 seconds the position is dimmed
+  and labelled with its age. A camera or solver that has stopped is reported
+  with a prompt to restart.
 * **Recovers by itself.** systemd restarts the software if it crashes, is
-  killed for memory, or its web server dies; a damaged `config.json` is moved
-  aside and the device starts on defaults.
+  killed for memory, or its web server dies. If the camera, solver or
+  integrator process stops on its own, the software exits so systemd starts it
+  again (`"restart_on_crash": true`; at most twice in ten minutes, after which
+  it stays up and the phone page reports the fault). It only exits when
+  systemd is confirmed to be set to restart it (the drop-in from migration
+  `starnudge_3`); otherwise it stays up and the page reports the fault. A
+  damaged `config.json` is moved aside and the device starts on defaults.
+* **Two restarts on the Setup tab.** "Restart" restarts the software only
+  (about a minute); "Restart the whole device" reboots the Pi.
+* **The phone's clock is the clock.** The page sends the time when it opens,
+  and again whenever the device's clock disagrees with the phone by more than
+  30 seconds.
+* **Requests that change something must be JSON.** Any `POST` under `/sn/`
+  without a JSON content type is refused (415), so a plain web form on another
+  page cannot drive the device. The `/sn/` routes have no password: anyone on
+  the device's Wi-Fi can use them.
+* **Software updates come from this fork only.** PiFinder's own update screen
+  reads StarNudge's manifest, not upstream's, so it cannot move the device
+  onto a stock PiFinder build.
 * **Motion sensor, switched on from the phone page** (Setup tab; off by
   default, `"imu_type": "none"`). Two things are handled that a PiFinder does
   not need (`python/PiFinder/starnudge_imu.py`):
@@ -54,7 +73,7 @@ What StarNudge changes (branch `starnudge`):
 
 All of it is switched by options in `default_config.json` (`gps_type`,
 `keyboard_type`, `imu_type`, `imu_mount`, `imu_read_check`, `excluded_catalogs`,
-`preload_ui`, `starnudge_home`).
+`preload_ui`, `starnudge_home`, `restart_on_crash`).
 
 **Install** on a Pi already running a PiFinder SD card image, with the Pi on a
 Wi-Fi network that has internet:

@@ -97,8 +97,8 @@
   .cam .mark::before, .cam .mark::after { content: ""; position: absolute; background: #ff5a4d; }
   .cam .mark::before { left: 50%; top: -8px; bottom: -8px; width: 2px; margin-left: -1px; }
   .cam .mark::after { top: 50%; left: -8px; right: -8px; height: 2px; margin-top: -1px; }
-  .cam .mark.new { border-color: #fff; border-style: dashed; }
-  .cam .mark.new::before, .cam .mark.new::after { background: #fff; }
+  .cam .mark.new { border-color: #ff9d94; border-style: dashed; }
+  .cam .mark.new::before, .cam .mark.new::after { background: #ff9d94; }
   #hfd { font-size: 56px; font-weight: 800; color: var(--bright); text-align: center; font-variant-numeric: tabular-nums; }
   #hfd-word { text-align: center; }
   #hfd-unit { text-align: center; font-size: 13px; color: var(--dim); min-height: 18px; margin-top: -4px; }
@@ -297,6 +297,10 @@
         <button class="btn primary" id="shutdown">Shut down</button>
         <button class="btn" id="restart">Restart</button>
       </div>
+      <p class="note" style="margin-bottom:6px">Restart takes about a minute and is the cure if StarNudge stops finding its position. If that does not help:</p>
+      <div class="row">
+        <button class="btn" id="reboot">Restart the whole device</button>
+      </div>
     </div>
 
     <h2>More</h2>
@@ -424,6 +428,11 @@
        restarts. If it says it has none, hand it this phone's time again now
        instead of waiting for the next page load. */
     if (!offline && !s.time.set && Date.now() - lastTimeSent > 5000) { sendTime(); }
+    /* The phone is the clock. If the device's idea of the time has moved away
+       from it (its own clock was corrected after start-up, say), put it right
+       now rather than at the next ten-minute send. */
+    if (!offline && s.time.set && s.time.utc && Date.now() - lastTimeSent > 15000 &&
+        Math.abs(Date.parse(s.time.utc) - Date.now()) > 30000) { sendTime(); }
     $("chip-time").textContent = s.time.set ? "Time ✓" : "Time ?";
     $("chip-time").className = "chip " + (s.time.set ? "ok" : "warn");
     $("chip-site").textContent = s.site.set ? (s.site.name || "Site ✓") : "Set site";
@@ -438,6 +447,8 @@
       sky.textContent = (s.solve.const || "Sky") + " ✓"; sky.className = "chip ok";
     } else if (s.solve.status === "tracking") {
       sky.textContent = "Moving…"; sky.className = "chip";
+    } else if (s.solve.status === "checking") {
+      sky.textContent = "Checking…"; sky.className = "chip";
     } else if (s.solve.status === "lost") {
       sky.textContent = "Lost stars"; sky.className = "chip warn";
     } else {
@@ -695,7 +706,8 @@
     var problem = state.health && !state.health.ok ? state.health.problem : null;
     /* Old numbers are shown dimmed and never as "on target" */
     var stale = offline || !!problem || status === "lost";
-    var onTarget = !!t.on_target && !stale;
+    /* On target only while the position is current: locked or tracking */
+    var onTarget = !!t.on_target && !stale && (status === "locked" || status === "tracking");
     setMove("mv-az", t.d_az, "→", "←", "turn right", "turn left", onTarget);
     setMove("mv-alt", t.d_alt, "↑", "↓", "tilt up", "tilt down", onTarget);
     $("go-some").classList.toggle("stale", stale);
@@ -719,6 +731,8 @@
         " ago. Hold still on open sky.";
     } else if (status === "tracking") {
       msg = "Following your movement. Pause for a moment to lock on.";
+    } else if (status === "checking") {
+      msg = "Checking where it is pointing. Hold still for a moment.";
     } else {
       msg = "Locked on" + (state.solve.stars ? " · " + state.solve.stars + " stars" : "") +
         (t.alt !== null ? " · target " + Math.round(t.alt) + "° up" : "");
@@ -1061,7 +1075,7 @@
       }
       if (!sky) { label("Loading the sky", W / 2, H / 2, COL.dim, 15, "center"); return; }
       var hz = horizonRows(lst), scope = scopeVec();
-      var status = state.solve.status, live = !offline && (status === "locked" || status === "tracking");
+      var status = state.solve.status, live = !offline && (status === "locked" || status === "tracking" || status === "checking");
       if (follow && scope) {
         var at = altaz(hz, scope); view.az = at.az; view.alt = Math.max(-0.2, Math.min(89 * RAD, at.alt));
       }
@@ -1427,7 +1441,12 @@
     power("shutdown", "Shut down now?", "Shutting down. Wait about 30 seconds, until the green light stops blinking, then unplug.");
   };
   $("restart").onclick = function () {
-    power("restart", "Restart now?", "Restarting. Give it about 3 minutes, then reload this page.");
+    power("restart_software", "Restart StarNudge now? It takes about a minute.",
+      "Restarting. Give it about a minute. This page picks up again by itself.");
+  };
+  $("reboot").onclick = function () {
+    power("restart", "Restart the whole device now? It takes about 3 minutes.",
+      "Restarting the whole device. Give it about 3 minutes, then reload this page.");
   };
 
   /* ---------- start ---------- */

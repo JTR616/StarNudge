@@ -25,14 +25,14 @@ sys_utils = utils.get_sys_utils()
 logger = logging.getLogger("UISoftware")
 
 REQUEST_TIMEOUT = 10
-# StarNudge: updates and the migration gate are read from the StarNudge
-# repository, not upstream PiFinder, so an upstream release (or its NixOS
-# image migration) can never be offered to, or replace, a StarNudge.
+# StarNudge: updates, the migration gate and the update manifest are all read
+# from the StarNudge repository, not upstream PiFinder, so an upstream release
+# (or its NixOS image migration, which would replace StarNudge) is not
+# offered: neither on the public path, which the gate governs, nor through
+# the hidden unlock below, which reads only the manifest. The StarNudge
+# repository publishes no manifest, so the unlock finds no release.
 MIGRATION_GATE_URL = f"{starnudge.UPDATE_RAW_URL}/migration_gate.json"
-UPDATE_MANIFEST_URL = (
-    "https://raw.githubusercontent.com/brickbots/PiFinder/"
-    "nixos-manifest/update-manifest.json"
-)
+UPDATE_MANIFEST_URL = f"{starnudge.UPDATE_RAW_URL}/update-manifest.json"
 
 # Secret unlock: 7x square button
 _UNLOCK_SEQUENCE = ["square"] * 7

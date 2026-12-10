@@ -344,7 +344,7 @@ def test_choosing_and_clearing_a_target(sn):
     # no plate solve yet, so no directions, and certainly not "on target"
     assert target["d_az"] is None and target["on_target"] is False
 
-    sn.client.post("/sn/target/clear")
+    sn.client.post("/sn/target/clear", json={})
     assert sn.client.get("/sn/state").get_json()["target"] is None
 
 
@@ -1346,3 +1346,103 @@ def test_the_page_has_the_chart_tab_and_the_align_overlay(sn):
     page = sn.client.get("/go").get_data(as_text=True)
     assert 'data-tab="chart"' in page and 'id="chart"' in page
     assert 'id="align-sky"' in page and 'id="sky-lines"' in page
+
+
+# --------------------------------------------------------------------------- #
+# Batch 1 after the independent audit
+# --------------------------------------------------------------------------- #
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "age, status",
+    [
+        (0.4, "locked"),
+        (1.8, "locked"),
+        (2.2, "checking"),
+        (4.8, "checking"),
+        (5.2, "lost"),
+    ],
+)
+def test_failed_frames_are_locked_briefly_then_checking_then_lost(sn, age, status):
+    """F-05. Two seconds covers a bad frame or two while sitting on an
+    object; after that the telescope may be moving, so it is not "locked"."""
+    estimate = pointing_at(M31_RA, M31_DEC, "CAM_FAILED", fix_age=age, matches=0)
+    state = aim_at_m31(sn, estimate)
+    assert state["solve"]["status"] == status
+    assert state["solve"]["solved"] is (status == "locked")
+    assert state["target"]["on_target"] is (status == "locked")
+    # The numbers are still there in every case
+    assert state["solve"]["ra"] == pytest.approx(M31_RA, abs=0.01)
+    assert state["target"]["sep"] == pytest.approx(0, abs=0.05)
+    assert state["solve"]["cam"] is None, "no sky overlay on a frame that did not solve"
+
+
+@pytest.mark.unit
+def test_a_good_frame_and_a_sensor_estimate_are_never_checking(sn):
+    for source, expected in (("CAM", "locked"), ("IMU", "tracking")):
+        state = aim_at_m31(sn, pointing_at(M31_RA, M31_DEC, source, fix_age=3.5))
+        assert state["solve"]["status"] == expected
+
+
+@pytest.mark.unit
+def test_near_here_keeps_its_list_while_checking(sn):
+    located(sn)
+    checking = pointing_at(M31_RA, M31_DEC, "CAM_FAILED", fix_age=3.5, matches=0)
+    listing = near(sn, checking)
+    assert listing["status"] == "checking" and listing["fixed"] is True
+    assert "M 31" in [obj["title"] for obj in listing["objects"]]
+    lost = pointing_at(M31_RA, M31_DEC, "CAM_FAILED", fix_age=9.0, matches=0)
+    assert near(sn, lost)["fixed"] is False
+
+
+@pytest.mark.unit
+def test_restart_restarts_the_software_and_the_second_choice_reboots(sensor_kit):
+    """F-03. A stopped camera or solver is cured by restarting the program,
+    which takes a minute, not by rebooting the Pi, which takes three."""
+    answer = sensor_kit.client.post("/sn/power", json={"action": "restart_software"})
+    assert answer.status_code == 200 and sensor_kit.restarts == ["software"]
+    answer = sensor_kit.client.post("/sn/power", json={"action": "restart"})
+    assert answer.status_code == 200 and sensor_kit.restarts == ["software", "device"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "route, form",
+    [
+        ("/sn/power", {"action": "shutdown"}),
+        ("/sn/power", {"action": "restart"}),
+        ("/sn/sensor", {"on": "true"}),
+        ("/sn/align", {"x": "10", "y": "10"}),
+        ("/sn/site/delete", {"index": "0"}),
+        ("/sn/target/clear", {}),
+        ("/sn/time", {"epoch_ms": "1796000000000"}),
+    ],
+)
+def test_only_json_requests_can_change_anything(sensor_kit, route, form):
+    """F-06. A form or plain-text post is all another website can make a
+    phone's browser send here; those are refused before they reach a route."""
+    assert sensor_kit.client.post(route, data=form).status_code == 415
+    assert (
+        sensor_kit.client.post(route, data="x", content_type="text/plain").status_code
+        == 415
+    )
+    assert sensor_kit.client.post(route).status_code == 415
+    assert sensor_kit.restarts == []
+    assert config.Config().get_option("imu_type") == "none"
+
+
+@pytest.mark.unit
+def test_reads_are_not_affected_by_the_json_rule(sn):
+    for route in ("/sn/state", "/sn/sensor", "/sn/sites", "/sn/chart/objects", "/go"):
+        assert sn.client.get(route).status_code == 200, route
+
+
+@pytest.mark.unit
+def test_the_page_offers_both_restarts_and_knows_the_checking_state(sn):
+    page = sn.client.get("/go").get_data(as_text=True)
+    assert 'id="restart"' in page and 'id="reboot"' in page
+    assert '"restart_software"' in page
+    assert 'status === "checking"' in page and "Checking…" in page
+    # ON TARGET needs a current position on the page too, whatever it is sent
+    assert '(status === "locked" || status === "tracking")' in page
+    # The pending alignment marker is red like everything else on the page
+    assert ".mark.new { border-color: #fff" not in page

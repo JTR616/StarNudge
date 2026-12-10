@@ -31,8 +31,14 @@ server process, so the object search reads the SQLite database directly
 instead of the in-memory catalogs (which live in the main process).
 
 None of these routes need the web password: the device serves its own
-Wi-Fi network at the eyepiece, and nothing here changes system settings. The
-one setting they do change is whether the motion sensor is used.
+Wi-Fi network at the eyepiece, and asking for a password in the dark, with
+gloves on, would make it unusable. That is a choice, not an oversight, and it
+means anyone on the same network can do what the page can do: shut the device
+down or restart it, move the alignment point, add or delete observing sites,
+set the time and the target, and switch the motion sensor on or off. Nothing
+here touches the Wi-Fi settings or the operating system; those stay behind
+the password on PiFinder's own pages. Requests that change anything must
+carry a JSON body, which a browser will not send from another website.
 """
 
 import contextlib
@@ -131,6 +137,9 @@ _DAY_MODE_SECONDS = 90
 # for at most 1 s and a solve takes well under that, so several frames in a
 # row have failed by the time this passes.
 _FIX_FRESH_SECONDS = 5.0
+# How long the last solve still counts as "locked" once frames stop solving:
+# about two frames. After that, and until _FIX_FRESH_SECONDS, it is "checking".
+_FAILED_GRACE_SECONDS = 2.0
 # No new camera frame (or no solve attempt on fresh frames) for this long
 # means that part of the device has stopped. Longer than the 30 s capture
 # interval the camera drops to in power-save.
@@ -825,7 +834,8 @@ class StarNudgeWeb:
     @staticmethod
     def _fix_status(source: Optional[str], age: Optional[float]) -> str:
         """locked: fresh camera solve. tracking: fresh motion-sensor estimate.
-        lost: there is an old position but nothing current."""
+        checking: the camera has stopped solving, but only just. lost: there
+        is an old position but nothing current."""
         if age is None or age > _FIX_FRESH_SECONDS:
             return "lost"
         if source == "IMU":
@@ -833,8 +843,15 @@ class StarNudgeWeb:
         if source == "CAM":
             return "locked"
         # CAM_FAILED: the newest frame did not solve; the position is from
-        # the last good one, still inside the freshness window.
-        return "locked"
+        # the last good one. One or two bad frames happen while sitting still
+        # on an object (a passing cloud, an aircraft), and "Locked on" should
+        # not blink for those. But a telescope being pushed also fails every
+        # frame, and then the position is wrong while still looking current.
+        # So after a short grace it is "checking": the numbers stay, but it
+        # is no longer called locked and can no longer be on target.
+        if age <= _FAILED_GRACE_SECONDS:
+            return "locked"
+        return "checking"
 
     @staticmethod
     def _camera_pose(solution, source: Optional[str], status: str) -> Optional[Dict]:
@@ -1125,7 +1142,9 @@ class StarNudgeWeb:
         source = solution.solve_source.value if solution.solve_source else None
         status = self._fix_status(source, self._fix_age(solution, time.time()))
         out["status"] = status
-        if status not in ("locked", "tracking"):
+        # "checking" is recent enough for a list of what is nearby: it must
+        # not empty and refill every time one frame fails
+        if status not in ("locked", "tracking", "checking"):
             return out
         out["fixed"] = True
         out["const"] = solution.constellation or ""
@@ -1402,12 +1421,18 @@ class StarNudgeWeb:
             self._restore_night_exposure()
 
     def power(self, action: str) -> Dict:
-        """Shut the device down cleanly (or restart it). There is no power
-        button on a StarNudge, and pulling the plug risks the SD card."""
+        """Shut the device down cleanly, or restart it. There is no power
+        button on a StarNudge, and pulling the plug risks the SD card.
+
+        ``restart_software`` restarts only the program (about a minute) and
+        is what cures a stopped camera or solver. ``restart`` reboots the
+        whole device (about three minutes), for when that is not enough."""
         sys_utils = utils.get_sys_utils()
         if action == "shutdown":
             self._restore_night_exposure()
             threading.Timer(1.0, sys_utils.shutdown).start()
+        elif action == "restart_software":
+            threading.Timer(1.0, sys_utils.restart_pifinder).start()
         elif action == "restart":
             threading.Timer(1.0, sys_utils.restart_system).start()
         else:
@@ -1530,6 +1555,19 @@ def register_starnudge_routes(app, server_instance) -> StarNudgeWeb:
     """Attach the StarNudge phone page and its JSON routes to the Flask app."""
     web = StarNudgeWeb(server_instance)
     server_instance.starnudge = web
+
+    @app.before_request
+    def sn_changes_need_json():
+        """Anything other than a read must arrive as JSON (see the module
+        docstring): a form or a plain-text post, which is all another
+        website can make a browser send here, is turned away."""
+        if (
+            request.path.startswith("/sn/")
+            and request.method not in ("GET", "HEAD", "OPTIONS")
+            and not request.is_json
+        ):
+            return _json({"error": "Requests that change something must be JSON"}, 415)
+        return None
 
     def _body() -> Dict:
         return request.get_json(silent=True) or {}

@@ -32,6 +32,7 @@ from multiprocessing.managers import BaseManager
 
 import PiFinder.i18n  # noqa: F401
 from PiFinder import solver
+from PiFinder import starnudge
 from PiFinder import config
 from PiFinder import pos_server
 from PiFinder import utils
@@ -351,6 +352,15 @@ def _build_pygame_keymaps():
 def web_server_has_died(server_process) -> bool:
     """True once the web server process has been started and has exited."""
     return server_process.exitcode is not None
+
+
+def stopped_process(processes: dict, ignore=()):
+    """The first of the named processes that has exited, as (name, process),
+    or None while all of them are running. Names in ``ignore`` are skipped."""
+    for name, process in processes.items():
+        if name not in ignore and process.exitcode is not None:
+            return name, process
+    return None
 
 
 def main(
@@ -695,6 +705,16 @@ def main(
 
         log_time = True
         last_web_server_check = time.monotonic()
+        # StarNudge ("restart_on_crash"): the processes the device cannot
+        # find its position without. See starnudge.restart_allowed.
+        essential_processes = {}
+        if cfg.get_option("restart_on_crash", False):
+            essential_processes = {
+                "Camera": image_process,
+                "Solver": solver_process,
+                "Integrator": integrator_process,
+            }
+        left_stopped: set = set()
         # Start of main except handler / loop
         try:
             while True:
@@ -709,6 +729,36 @@ def main(
                             "Web server process stopped (exit code "
                             f"{server_process.exitcode}); exiting for restart"
                         )
+                    stopped = stopped_process(essential_processes, left_stopped)
+                    if stopped is not None:
+                        name, process = stopped
+                        decision = starnudge.restart_decision(name)
+                        if decision == "restart":
+                            raise RuntimeError(
+                                f"{name} process stopped (exit code "
+                                f"{process.exitcode}); exiting for restart"
+                            )
+                        # Stay up so the phone page can say what is wrong
+                        left_stopped.add(name)
+                        if decision == "limit":
+                            # Restarted twice for this in ten minutes already:
+                            # the fault is still there.
+                            logger.error(
+                                "%s process stopped again (exit code %s); not "
+                                "restarting a third time. The phone page "
+                                "reports it.",
+                                name,
+                                process.exitcode,
+                            )
+                        else:
+                            logger.error(
+                                "%s process stopped (exit code %s). Not exiting "
+                                "for a restart: systemd is not set to start "
+                                "PiFinder again (run pifinder_post_update.sh). "
+                                "The phone page reports it.",
+                                name,
+                                process.exitcode,
+                            )
 
                 # Poll pygame keyboard events
                 if pygame_events_enabled:

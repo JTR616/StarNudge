@@ -920,6 +920,11 @@ def solver(
             )
         except ValueError:
             logger.exception("Not using cedar_detect")
+        except OSError:
+            # StarNudge: any other failure to start it (not executable, out of
+            # memory, a shared-memory clash) used to end the solver process
+            # for good. tetra3's own star finder is slower but works.
+            logger.exception("Not using cedar_detect")
 
         try:
             while True:
