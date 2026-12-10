@@ -67,6 +67,13 @@
         },
 
         /////////////////////////////////////////////////////////////////
+        ////// StarNudge: Wi-Fi mode and the fallback to the access point.
+        // A fallback restarts the device, so the reason has to be in the log.
+        "StarNudge.WiFi": {
+            "level": "INFO"
+        },
+
+        /////////////////////////////////////////////////////////////////
         ////// On-disk caches (Hipparcos pickle, catalog composite pickle)
         "Plot": {
             "level": "INFO"

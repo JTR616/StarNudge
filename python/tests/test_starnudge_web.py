@@ -1446,3 +1446,203 @@ def test_the_page_offers_both_restarts_and_knows_the_checking_state(sn):
     assert '(status === "locked" || status === "tracking")' in page
     # The pending alignment marker is red like everything else on the page
     assert ".mark.new { border-color: #fff" not in page
+
+
+# --------------------------------------------------------------------------- #
+# Wi-Fi mode on the Setup tab (audit F-02)
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def wifi_kit(sn, monkeypatch, tmp_path):
+    """The web kit on a stand-in Pi: a mode file the switch rewrites, a list
+    of saved networks, and the reboot captured."""
+    from PiFinder import starnudge_wifi
+
+    mode_file = tmp_path / "wifi_status.txt"
+    mode_file.write_text("Client")
+    marker_file = tmp_path / "wifi_marker.json"
+    sn.did = []
+    sn.networks = [{"ssid": "Observatory"}]
+
+    class Network:
+        def get_wifi_networks(self):
+            return sn.networks
+
+        def get_connected_ssid(self):
+            return "Observatory"
+
+        def get_ap_name(self):
+            return "StarNudgeAP"
+
+    class SysUtils:
+        @staticmethod
+        def go_wifi_ap():
+            sn.did.append("ap")
+            mode_file.write_text("AP")
+
+        @staticmethod
+        def go_wifi_cli():
+            sn.did.append("client")
+            mode_file.write_text("Client")
+
+        @staticmethod
+        def restart_system():
+            sn.did.append("reboot")
+
+        @staticmethod
+        def restart_pifinder():
+            sn.did.append("software")
+
+        @staticmethod
+        def shutdown():
+            sn.did.append("shutdown")
+
+    SysUtils.Network = Network
+
+    class Now:
+        def __init__(self, delay, func):
+            self.func = func
+
+        def start(self):
+            self.func()
+
+    monkeypatch.setattr(starnudge_wifi, "SAVED_MODE_FILE", str(mode_file))
+    monkeypatch.setattr(starnudge_wifi, "LIVE_FILE", str(tmp_path / "wifi_live.json"))
+    monkeypatch.setattr(starnudge_wifi, "MARKER_FILE", str(marker_file))
+    monkeypatch.setattr(starnudge_wifi, "network_address", lambda: "192.168.1.50")
+    monkeypatch.setattr(starnudge_web.utils, "get_sys_utils", lambda: SysUtils)
+    monkeypatch.setattr(starnudge_web.threading, "Timer", Now)
+    sn.mode_file, sn.marker_file = mode_file, marker_file
+    return sn
+
+
+@pytest.mark.unit
+def test_the_page_can_ask_where_the_wifi_stands(wifi_kit):
+    report = wifi_kit.client.get("/sn/wifi").get_json()
+    assert report["available"] is True and report["mode"] == "Client"
+    assert report["ssid"] == "Observatory" and report["fallback"] is False
+    assert report["ap_name"] == "StarNudgeAP" and report["saved"] == 1
+    assert report["host"]
+    assert wifi_kit.did == [], "asking changes nothing"
+
+
+@pytest.mark.unit
+def test_switching_mode_from_the_page_saves_it_then_reboots(wifi_kit):
+    answer = wifi_kit.client.post("/sn/wifi", json={"mode": "AP"})
+    assert answer.status_code == 200
+    assert answer.get_json() == {"mode": "AP", "changed": True, "restart": True}
+    assert wifi_kit.did == ["ap", "reboot"], "saved first, then the reboot"
+
+    answer = wifi_kit.client.post("/sn/wifi", json={"mode": "Client"})
+    assert answer.get_json()["restart"] is True
+    assert wifi_kit.did == ["ap", "reboot", "client", "reboot"]
+
+
+@pytest.mark.unit
+def test_choosing_the_mode_it_is_already_in_does_nothing(wifi_kit):
+    answer = wifi_kit.client.post("/sn/wifi", json={"mode": "Client"})
+    assert answer.get_json() == {"mode": "Client", "changed": False, "restart": False}
+    assert wifi_kit.did == []
+
+
+@pytest.mark.unit
+def test_client_mode_with_no_saved_network_is_refused_with_the_reason(wifi_kit):
+    wifi_kit.mode_file.write_text("AP")
+    wifi_kit.networks = []
+    answer = wifi_kit.client.post("/sn/wifi", json={"mode": "Client"})
+    assert answer.status_code == 400
+    assert "No Wi-Fi network is saved" in answer.get_json()["error"]
+    assert wifi_kit.did == [] and wifi_kit.mode_file.read_text() == "AP"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("body", [{}, {"mode": "Home"}, {"mode": None}, {"mode": 1}])
+def test_a_wifi_request_that_names_no_mode_changes_nothing(wifi_kit, body):
+    answer = wifi_kit.client.post("/sn/wifi", json=body)
+    assert answer.status_code == 400 and wifi_kit.did == []
+
+
+@pytest.mark.unit
+def test_the_wifi_switch_needs_json_like_every_other_change(wifi_kit):
+    assert wifi_kit.client.post("/sn/wifi", data={"mode": "AP"}).status_code == 415
+    assert wifi_kit.client.post("/sn/wifi").status_code == 415
+    assert wifi_kit.did == []
+
+
+def _fallen_back(kit):
+    kit.mode_file.write_text("AP")
+    kit.marker_file.write_text('{"state": "fallback"}')
+
+
+@pytest.mark.unit
+def test_after_a_fallback_the_page_is_told_and_both_ways_out_work(wifi_kit):
+    _fallen_back(wifi_kit)
+    report = wifi_kit.client.get("/sn/wifi").get_json()
+    assert report["fallback"] is True and report["mode"] == "AP"
+
+    # Stay an access point: nothing to run, nothing restarts
+    answer = wifi_kit.client.post("/sn/wifi", json={"mode": "AP"})
+    assert answer.get_json() == {"mode": "AP", "changed": True, "restart": False}
+    assert wifi_kit.did == []
+    assert wifi_kit.client.get("/sn/wifi").get_json()["fallback"] is False
+
+    # Or look again: Client is saved, then the reboot
+    _fallen_back(wifi_kit)
+    answer = wifi_kit.client.post("/sn/wifi", json={"mode": "Client"})
+    assert answer.get_json()["restart"] is True
+    assert wifi_kit.did == ["client", "reboot"]
+    assert not wifi_kit.marker_file.exists()
+
+
+@pytest.mark.unit
+def test_shutting_down_after_a_fallback_saves_client_mode_first(wifi_kit):
+    _fallen_back(wifi_kit)
+    answer = wifi_kit.client.post("/sn/power", json={"action": "shutdown"})
+    assert answer.status_code == 200
+    assert wifi_kit.did == ["client", "shutdown"], "saved before the power goes"
+    assert wifi_kit.mode_file.read_text() == "Client"
+    assert not wifi_kit.marker_file.exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("action", ["restart", "restart_software"])
+def test_restarting_after_a_fallback_keeps_the_access_point(wifi_kit, action):
+    """Only a shutdown ends the session. A restart comes back the same way."""
+    _fallen_back(wifi_kit)
+    answer = wifi_kit.client.post("/sn/power", json={"action": action})
+    assert answer.status_code == 200
+    assert wifi_kit.did == ["reboot" if action == "restart" else "software"]
+    assert wifi_kit.mode_file.read_text() == "AP" and wifi_kit.marker_file.exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["AP", "Client"])
+def test_an_ordinary_shutdown_leaves_the_wifi_mode_alone(wifi_kit, mode):
+    wifi_kit.mode_file.write_text(mode)
+    wifi_kit.client.post("/sn/power", json={"action": "shutdown"})
+    assert wifi_kit.did == ["shutdown"] and wifi_kit.mode_file.read_text() == mode
+
+
+@pytest.mark.unit
+def test_on_a_development_machine_the_wifi_section_has_nothing_to_show(
+    sn, monkeypatch, tmp_path
+):
+    from PiFinder import starnudge_wifi
+
+    # No wifi_status.txt: nothing has ever set a Wi-Fi mode here
+    monkeypatch.setattr(starnudge_wifi, "SAVED_MODE_FILE", str(tmp_path / "none.txt"))
+    report = sn.client.get("/sn/wifi").get_json()
+    assert report["available"] is False
+    answer = sn.client.post("/sn/wifi", json={"mode": "AP"})
+    assert answer.status_code == 400
+
+
+@pytest.mark.unit
+def test_the_setup_tab_has_the_wifi_switch_in_its_own_words(sn):
+    page = sn.client.get("/go").get_data(as_text=True)
+    assert 'id="wifi-ap"' in page and 'id="wifi-client"' in page
+    assert ">Access Point</button>" in page and ">Client</button>" in page
+    # It is used at an observatory and a dark site, not only at home
+    assert "home wi" not in page.lower()
+    # Networks and their passwords stay behind PiFinder's password
+    assert '<a href="/network">Add or remove Wi-Fi networks</a>' in page
+    assert "loadWifi()" in page

@@ -53,7 +53,20 @@ What StarNudge changes (branch `starnudge`):
 * **Requests that change something must be JSON.** Any `POST` under `/sn/`
   without a JSON content type is refused (415), so a plain web form on another
   page cannot drive the device. The `/sn/` routes have no password: anyone on
-  the device's Wi-Fi can use them.
+  the device's own Wi-Fi, or in Client mode anyone on the network it joined,
+  can use them, including the Wi-Fi mode switch.
+* **Wi-Fi mode on the Setup tab, and a way back.** Setup switches between
+  Access Point (the device's own network) and Client (it joins a network it
+  knows, such as an observatory's); either restarts the device. Networks and
+  their passwords are still added on PiFinder's Network page. If the device
+  starts in Client mode and has no network address 90 seconds after power-on,
+  it switches itself to Access Point and reboots, so it can always be reached
+  (`"wifi_fallback": true`, `python/PiFinder/starnudge_wifi.py`). After such
+  a fallback, shutting down from the phone page saves Client mode again, so
+  the next power-on looks for a known network; if the plug is pulled instead
+  it stays an access point. It is tried at most twice in a row and decided
+  once per boot, so it cannot loop and a network that drops out later does
+  not trigger it.
 * **Software updates come from this fork only.** PiFinder's own update screen
   reads StarNudge's manifest, not upstream's, so it cannot move the device
   onto a stock PiFinder build.
@@ -73,7 +86,7 @@ What StarNudge changes (branch `starnudge`):
 
 All of it is switched by options in `default_config.json` (`gps_type`,
 `keyboard_type`, `imu_type`, `imu_mount`, `imu_read_check`, `excluded_catalogs`,
-`preload_ui`, `starnudge_home`, `restart_on_crash`).
+`preload_ui`, `starnudge_home`, `restart_on_crash`, `wifi_fallback`).
 
 **Install** on a Pi already running a PiFinder SD card image, with the Pi on a
 Wi-Fi network that has internet:

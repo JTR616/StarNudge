@@ -290,6 +290,20 @@
       <p class="note" id="imu-detail" style="display:none"></p>
     </div>
 
+    <div id="wifi-box" style="display:none">
+      <h2>Wi-Fi</h2>
+      <div class="panel">
+        <p class="note" id="wifi-note">Checking the Wi-Fi.</p>
+        <div class="row">
+          <button class="btn" id="wifi-ap">Access Point</button>
+          <button class="btn" id="wifi-client">Client</button>
+        </div>
+        <p class="note"><b>Access Point:</b> StarNudge makes its own Wi-Fi network, <span id="wifi-ap-name">StarNudgeAP</span>. Works anywhere. Your phone has no internet while it is on it.</p>
+        <p class="note"><b>Client:</b> StarNudge joins a Wi-Fi network it knows, and your phone stays on that network. If it finds none when it starts, it comes back as its own network a few minutes later.</p>
+        <p class="note"><a href="/network">Add or remove Wi-Fi networks</a> (asks for the password)</p>
+      </div>
+    </div>
+
     <h2>Power</h2>
     <div class="panel">
       <p class="note" id="power-note">Always shut down here before unplugging. Pulling the plug while it is running can corrupt the memory card.</p>
@@ -368,7 +382,7 @@
       b.classList.toggle("on", b.dataset.tab === name);
     });
     if (name !== "setup") { stopFocus(); stopAlign(); }
-    if (name === "setup") { loadSites(); loadSensor(); }
+    if (name === "setup") { loadSites(); loadSensor(); loadWifi(); }
     if (name === "find") { refreshFind(); }
     if (name === "chart") { chart.open(); }
     schedulePoll(0);
@@ -1429,6 +1443,76 @@
     });
   };
   setInterval(function () { if (tab === "setup" && !document.hidden) { loadSensor(); } }, 4000);
+
+  /* ---------- Wi-Fi ---------- */
+  var wifi = null, wifiBusy = 0;
+  function showWifi(r) {
+    if (!r || !r.available) { wifi = null; $("wifi-box").style.display = "none"; return; }
+    wifi = r; $("wifi-box").style.display = "";
+    var ap = r.mode === "AP" && !r.fallback, client = r.mode === "Client" && !r.fallback;
+    $("wifi-ap").className = "btn" + (ap ? " primary" : "");
+    $("wifi-client").className = "btn" + (client ? " primary" : "");
+    $("wifi-ap").textContent = "Access Point" + (ap ? " \u2713" : "");
+    $("wifi-client").textContent = "Client" + (client ? " \u2713" : "");
+    $("wifi-ap-name").textContent = r.ap_name;
+    /* Leave a "restarting" message alone while the device goes away */
+    if (Date.now() - wifiBusy < 90000) { return; }
+    var note = $("wifi-note");
+    if (r.fallback) {
+      note.textContent = "StarNudge found no Wi-Fi network it knows, so it started its own, " + r.ap_name +
+        ". After you shut it down from this page, the next start looks for a network again. " +
+        "To look again now, tap Client. To stay on its own network from now on, tap Access Point.";
+      note.className = "note warn";
+    } else if (ap) {
+      note.textContent = "On its own network, " + r.ap_name + "."; note.className = "note";
+    } else {
+      note.textContent = r.ssid ? "Joined to the Wi-Fi network " + r.ssid + "." : "In Client mode, on a network it knows.";
+      note.className = "note";
+    }
+  }
+  function loadWifi() {
+    api("/sn/wifi", undefined, 8000).then(showWifi).catch(function () {});
+  }
+  function setWifi(mode, question, done) {
+    if (!window.confirm(question)) { return; }
+    api("/sn/wifi", { mode: mode }).then(function (r) {
+      if (r.restart) {
+        wifiBusy = Date.now();
+        $("wifi-note").textContent = done; $("wifi-note").className = "note warn";
+      } else { loadWifi(); }
+    }).catch(function (err) {
+      wifiBusy = 0; $("wifi-note").textContent = err.message; $("wifi-note").className = "note warn";
+    });
+  }
+  $("wifi-ap").onclick = function () {
+    if (!wifi || (wifi.mode === "AP" && !wifi.fallback)) { return; }
+    if (wifi.fallback) {
+      setWifi("AP", "Stay on its own network, " + wifi.ap_name + ", from now on? Nothing restarts. " +
+        "It will no longer look for a Wi-Fi network when it starts.", "");
+      return;
+    }
+    setWifi("AP",
+      "Switch to Access Point? The whole device restarts, which takes about 3 minutes. " +
+      "Then join this phone to " + wifi.ap_name + ".",
+      "Restarting as an access point. In about 3 minutes, join this phone to " + wifi.ap_name + " and reload this page.");
+  };
+  $("wifi-client").onclick = function () {
+    if (!wifi || (wifi.mode === "Client" && !wifi.fallback)) { return; }
+    var where = "http://" + wifi.host + ".local";
+    var after = "Restarting to join a Wi-Fi network. In about 3 minutes, with this phone on the same network, open " +
+      where + ". If StarNudge finds no network it knows, it comes back as " + wifi.ap_name + " a few minutes later.";
+    if (wifi.fallback) {
+      setWifi("Client",
+        "Look for a Wi-Fi network again? The whole device restarts, which takes about 3 minutes. " +
+        "If it finds none it knows, it comes back as " + wifi.ap_name + " a few minutes later.", after);
+      return;
+    }
+    setWifi("Client",
+      "Switch to Client? The whole device restarts and joins a Wi-Fi network it knows. " +
+      "This phone must be on the same network to reach it. " +
+      "If it finds none, it comes back as " + wifi.ap_name + " a few minutes later.", after);
+  };
+  setInterval(function () { if (tab === "setup" && !document.hidden) { loadWifi(); } }, 20000);
 
   /* ---------- power ---------- */
   function power(action, question, done) {

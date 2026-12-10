@@ -24,21 +24,25 @@ interface. This module adds that interface to PiFinder's web server:
 * ``/sn/align``      tell the finder where the telescope is pointing in the frame
 * ``/sn/power``      clean shutdown / restart
 * ``/sn/sensor``     motion sensor: status, and switching it on or off
+* ``/sn/wifi``       Wi-Fi mode (access point or client): status, and switching
 
 It is registered from ``Server.__init__`` the same way ``api_extensions`` is,
 and keeps its hands off the rest of the server. Everything runs in the web
 server process, so the object search reads the SQLite database directly
 instead of the in-memory catalogs (which live in the main process).
 
-None of these routes need the web password: the device serves its own
-Wi-Fi network at the eyepiece, and asking for a password in the dark, with
-gloves on, would make it unusable. That is a choice, not an oversight, and it
-means anyone on the same network can do what the page can do: shut the device
-down or restart it, move the alignment point, add or delete observing sites,
-set the time and the target, and switch the motion sensor on or off. Nothing
-here touches the Wi-Fi settings or the operating system; those stay behind
-the password on PiFinder's own pages. Requests that change anything must
-carry a JSON body, which a browser will not send from another website.
+None of these routes need the web password: asking for a password in the
+dark, with gloves on, would make the page unusable at the eyepiece. That is a
+choice, not an oversight, and it means anyone on the same network can do what
+the page can do: shut the device down or restart it, move the alignment point,
+add or delete observing sites, set the time and the target, switch the motion
+sensor on or off, and switch the device between its own Wi-Fi network and
+joining one it knows (which restarts it). On the device's own network that is
+whoever has its Wi-Fi password; in Client mode it is everyone on the network
+it joined. The saved networks and their passwords, the access point's name
+and the operating system stay behind the password on PiFinder's own pages.
+Requests that change anything must carry a JSON body, which a browser will
+not send from another website.
 """
 
 import contextlib
@@ -62,6 +66,7 @@ from PiFinder import (
     starnudge,
     starnudge_chart,
     starnudge_imu,
+    starnudge_wifi,
     utils,
 )
 from PiFinder.calc_utils import sf_utils
@@ -1430,6 +1435,9 @@ class StarNudgeWeb:
         sys_utils = utils.get_sys_utils()
         if action == "shutdown":
             self._restore_night_exposure()
+            # After a Wi-Fi fallback, the next power-on looks for a known
+            # network again (never raises; see starnudge_wifi)
+            starnudge_wifi.before_shutdown(sys_utils)
             threading.Timer(1.0, sys_utils.shutdown).start()
         elif action == "restart_software":
             threading.Timer(1.0, sys_utils.restart_pifinder).start()
@@ -1507,6 +1515,21 @@ class StarNudgeWeb:
         self._options = (0.0, {})
         threading.Timer(1.0, utils.get_sys_utils().restart_pifinder).start()
         return {"on": on, "restarting": True}
+
+    def wifi(self) -> Dict:
+        """Where the Wi-Fi stands, for the Setup tab."""
+        return starnudge_wifi.status()
+
+    def set_wifi(self, mode: str) -> Dict:
+        """Switch between the device's own network ("AP") and joining one it
+        knows ("Client"). The mode takes effect when the device starts, so
+        the whole device restarts. Choosing "AP" when it is one already, after
+        a fallback, only tells it to stay one."""
+        sys_utils = utils.get_sys_utils()
+        result = starnudge_wifi.switch(mode, sys_utils)
+        if result["restart"]:
+            threading.Timer(1.0, sys_utils.restart_system).start()
+        return result
 
     def align(self, x: float, y: float, snap: bool) -> Dict:
         """Record that the telescope is centred on frame pixel (x, y)."""
@@ -1718,6 +1741,12 @@ def register_starnudge_routes(app, server_instance) -> StarNudgeWeb:
                 return _json({"error": "Say on: true or on: false"}, 400)
             return _guard(lambda: web.set_sensor(body["on"]))
         return _guard(web.sensor)
+
+    @app.route("/sn/wifi", methods=["GET", "POST"])
+    def sn_wifi():
+        if request.method == "POST":
+            return _guard(lambda: web.set_wifi(_body().get("mode")))
+        return _guard(web.wifi)
 
     @app.route("/sn/align", methods=["POST"])
     def sn_align():

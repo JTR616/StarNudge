@@ -33,6 +33,7 @@ from multiprocessing.managers import BaseManager
 import PiFinder.i18n  # noqa: F401
 from PiFinder import solver
 from PiFinder import starnudge
+from PiFinder import starnudge_wifi
 from PiFinder import config
 from PiFinder import pos_server
 from PiFinder import utils
@@ -429,6 +430,14 @@ def main(
         "integrator": integrator_command_queue,
     }
     cfg = config.Config()
+
+    # StarNudge ("wifi_fallback"): a device started in Client mode where there
+    # is no Wi-Fi network it knows comes back as the access point, because
+    # with no screen or keys there is no other way to reach it. Started here,
+    # before the web server, so the server sees the mode the device runs in.
+    # See starnudge_wifi.
+    if cfg.get_option("wifi_fallback", False):
+        starnudge_wifi.start()
 
     # init screen
     screen_brightness = cfg.get_option("display_brightness")
