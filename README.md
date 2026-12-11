@@ -69,6 +69,20 @@ What StarNudge changes (branch `starnudge`):
   it stays an access point. It is tried at most twice in a row and decided
   once per boot, so it cannot loop and a network that drops out later does
   not trigger it.
+* **Update from the phone, with a way back.** The Setup tab shows the
+  installed version, looks for a newer one on this repository's `starnudge`
+  branch, and installs it (the device must be on a Wi-Fi network with
+  internet, so in Client mode). It only moves forwards along that branch, and
+  refuses if software files on the device were changed by hand. Changed
+  Python and JSON files are checked to be well-formed before the software
+  restarts. After the restart the update counts as done only once the phone
+  page answers on the device; if it has not within 4 minutes, or within two
+  starts, the previous version is put back and that update is not offered
+  again (`python/PiFinder/starnudge_update.py`, log in
+  `~/PiFinder_data/starnudge_update.log`). System steps an update runs
+  (packages, migrations) are not undone. **Everything pushed to `starnudge`
+  is an update every device will be offered**, so changes are tried on
+  another branch first.
 * **Software updates come from this fork only.** PiFinder's own update screen
   reads StarNudge's manifest, not upstream's, so it cannot move the device
   onto a stock PiFinder build.
