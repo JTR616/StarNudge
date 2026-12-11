@@ -15,8 +15,9 @@ Everything needed to build the hardware:
 | `StarNudge-2-cover-eyepiece-RIGHT.3mf` | Cover, lettering turned for an eyepiece on the right |
 | `StarNudge-3-foot-and-lens-cap.3mf` | Tall dovetail foot, lens cap |
 
-Print one of the two covers. The lens cap and the stub on the cover that it
-parks on are the newest parts and have not been test-fitted yet.
+Print one of the two covers. The lens cap is a plug: it pushes into the end
+of the hood until it is snug, and parks the same way in the socket on the back
+of the cover.
 
 The software install is one command, described in the guide and in the
 [main README](../README.md).
