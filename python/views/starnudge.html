@@ -689,9 +689,12 @@
     if (sec < 90) { return Math.round(sec) + " s"; }
     return Math.round(sec / 60) + " min";
   }
+  /* As the PiFinder's own push-to screen: one decimal, and two once within a
+     degree, for the last fine adjustment. One decimal even far away, so that
+     on a long push the number is seen to move. */
   function fmtDeg(v) {
     var a = Math.abs(v);
-    return (a >= 10 ? a.toFixed(0) : a.toFixed(1)) + "°";
+    return a.toFixed(a < 1 ? 2 : 1) + "°";
   }
   /* onTarget: the object is in the eyepiece. Each box then shows a tick and
      what is left, not an order to keep turning: a small turn left over on

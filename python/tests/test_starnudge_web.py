@@ -1646,3 +1646,19 @@ def test_the_setup_tab_has_the_wifi_switch_in_its_own_words(sn):
     # Networks and their passwords stay behind PiFinder's password
     assert '<a href="/network">Add or remove Wi-Fi networks</a>' in page
     assert "loadWifi()" in page
+
+
+@pytest.mark.unit
+def test_the_push_to_numbers_use_the_pifinders_decimals(sn):
+    """One decimal, two within a degree, as PiFinder's own push-to screen.
+    Far from the target a whole degree is a long push: with only whole
+    degrees the number sat still and looked dead (field test, 10 Dec 2026)."""
+    page = sn.client.get("/go").get_data(as_text=True)
+    assert 'return a.toFixed(a < 1 ? 2 : 1) + "°";' in page
+    assert "a >= 10 ? a.toFixed(0)" not in page
+    # The same rule as the stock screen
+    from PiFinder.ui import ui_utils
+
+    assert "decimals = 2 if value < 1 else 1" in open(ui_utils.__file__).read()
+    # The device sends hundredths, so a hundredth shown is one it measured
+    assert 'out["d_az"] = round(float(d_az), 2)' in open(starnudge_web.__file__).read()
