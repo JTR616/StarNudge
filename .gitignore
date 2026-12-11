@@ -171,3 +171,6 @@ astro_data/comets.txt
 test_ubx
 test_ubx/*
 python/telemetry_analysis/
+
+# StarNudge: the case print files are 3MF (they carry both filament colours)
+!starnudge-build/print-files/*.3mf

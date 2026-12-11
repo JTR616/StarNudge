@@ -96,6 +96,9 @@ curl -sL https://raw.githubusercontent.com/JTR616/StarNudge/starnudge/starnudge_
 sudo reboot
 ```
 
+**Build your own:** the parts list, the 3D-printed case and step-by-step build
+instructions are in [`starnudge-build/`](./starnudge-build).
+
 **Cedar Detect licensing:** the bundled Cedar Detect binaries are licensed to
 the PiFinder project (see below). That grant does not extend to this fork.
 StarNudge is a personal, non-commercial build; anyone distributing or selling
