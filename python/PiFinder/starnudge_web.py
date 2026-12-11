@@ -25,6 +25,7 @@ interface. This module adds that interface to PiFinder's web server:
 * ``/sn/power``      clean shutdown / restart
 * ``/sn/sensor``     motion sensor: status, and switching it on or off
 * ``/sn/wifi``       Wi-Fi mode (access point or client): status, and switching
+* ``/sn/update``     the installed version; looking for and installing an update
 
 It is registered from ``Server.__init__`` the same way ``api_extensions`` is,
 and keeps its hands off the rest of the server. Everything runs in the web
@@ -36,10 +37,12 @@ dark, with gloves on, would make the page unusable at the eyepiece. That is a
 choice, not an oversight, and it means anyone on the same network can do what
 the page can do: shut the device down or restart it, move the alignment point,
 add or delete observing sites, set the time and the target, switch the motion
-sensor on or off, and switch the device between its own Wi-Fi network and
-joining one it knows (which restarts it). On the device's own network that is
-whoever has its Wi-Fi password; in Client mode it is everyone on the network
-it joined. The saved networks and their passwords, the access point's name
+sensor on or off, switch the device between its own Wi-Fi network and
+joining one it knows (which restarts it), and install the latest published
+StarNudge software (only ever from the StarNudge repository's ``starnudge``
+branch, and only forwards; see starnudge_update). On the device's own
+network that is whoever has its Wi-Fi password; in Client mode it is everyone
+on the network it joined. The saved networks and their passwords, the access point's name
 and the operating system stay behind the password on PiFinder's own pages.
 Requests that change anything must carry a JSON body, which a browser will
 not send from another website.
@@ -66,6 +69,7 @@ from PiFinder import (
     starnudge,
     starnudge_chart,
     starnudge_imu,
+    starnudge_update,
     starnudge_wifi,
     utils,
 )
@@ -1531,6 +1535,32 @@ class StarNudgeWeb:
             threading.Timer(1.0, sys_utils.restart_system).start()
         return result
 
+    def update(self) -> Dict:
+        """The installed version and how the last update went, for the Setup
+        tab. Does not use the network."""
+        return starnudge_update.status()
+
+    def run_update(self, action: str) -> Dict:
+        """``check`` asks the StarNudge repository whether there is a newer
+        version (this is the only part that waits on the internet).
+        ``apply`` installs it in the background and restarts the software;
+        the page follows it through ``update``."""
+        if action == "check":
+            found = starnudge_update.check()
+            found.pop("target", None)
+            return found
+        if action == "apply":
+            sys_utils = utils.get_sys_utils()
+            self._restore_night_exposure()
+
+            def restart():
+                threading.Timer(1.5, sys_utils.restart_pifinder).start()
+
+            if not starnudge_update.updater().begin(restart):
+                raise ValueError("An update is already running")
+            return {"started": True}
+        raise ValueError("Unknown update action")
+
     def align(self, x: float, y: float, snap: bool) -> Dict:
         """Record that the telescope is centred on frame pixel (x, y)."""
         x, y = float(x), float(y)
@@ -1747,6 +1777,12 @@ def register_starnudge_routes(app, server_instance) -> StarNudgeWeb:
         if request.method == "POST":
             return _guard(lambda: web.set_wifi(_body().get("mode")))
         return _guard(web.wifi)
+
+    @app.route("/sn/update", methods=["GET", "POST"])
+    def sn_update():
+        if request.method == "POST":
+            return _guard(lambda: web.run_update(_body().get("action")))
+        return _guard(web.update)
 
     @app.route("/sn/align", methods=["POST"])
     def sn_align():

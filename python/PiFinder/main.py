@@ -33,6 +33,7 @@ from multiprocessing.managers import BaseManager
 import PiFinder.i18n  # noqa: F401
 from PiFinder import solver
 from PiFinder import starnudge
+from PiFinder import starnudge_update
 from PiFinder import starnudge_wifi
 from PiFinder import config
 from PiFinder import pos_server
@@ -1348,6 +1349,16 @@ if __name__ == "__main__":
     # add the handlers to the logger
     if args.verbose:
         rlogger.setLevel(logging.DEBUG)
+
+    # StarNudge: an update installed from the phone page is confirmed, or
+    # undone, each time the software starts. Checked here, before any
+    # hardware is set up, so a new version that fails later in the start is
+    # still counted. Does nothing unless such an update is waiting. When it
+    # has put the old version back, leave with a failure so systemd starts
+    # that one. See starnudge_update.
+    if starnudge_update.start() == "undone":
+        rlogger.error("A software update did not start and was undone. Restarting.")
+        raise SystemExit(1)
 
     import importlib
 

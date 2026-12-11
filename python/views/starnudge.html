@@ -39,6 +39,7 @@
   button.btn { font-weight: 600; text-align: center; }
   button.btn.primary { border-color: var(--bright); color: var(--bright); }
   button.btn:active { background: var(--line); }
+  button.btn:disabled { opacity: .45; }
   .row { display: flex; gap: 8px; }
   .filters { display: flex; gap: 6px; overflow-x: auto; padding: 12px 0 6px; }
   .filters button { flex: none; }
@@ -304,6 +305,18 @@
       </div>
     </div>
 
+    <h2>Software</h2>
+    <div class="panel">
+      <p class="note" id="update-version">Checking the version.</p>
+      <p class="note" id="update-note" style="display:none"></p>
+      <ul class="note" id="update-changes" style="display:none;margin:0 0 10px 18px;padding:0"></ul>
+      <div class="row">
+        <button class="btn" id="update-check">Check for updates</button>
+        <button class="btn primary" id="update-apply" style="display:none">Update</button>
+      </div>
+      <p class="note" style="margin-top:8px;margin-bottom:0">Updating needs internet, so StarNudge must be in Client mode on a Wi-Fi network that has it. Do it before you go out, not in the field.</p>
+    </div>
+
     <h2>Power</h2>
     <div class="panel">
       <p class="note" id="power-note">Always shut down here before unplugging. Pulling the plug while it is running can corrupt the memory card.</p>
@@ -382,7 +395,7 @@
       b.classList.toggle("on", b.dataset.tab === name);
     });
     if (name !== "setup") { stopFocus(); stopAlign(); }
-    if (name === "setup") { loadSites(); loadSensor(); loadWifi(); }
+    if (name === "setup") { loadSites(); loadSensor(); loadWifi(); loadUpdate(); }
     if (name === "find") { refreshFind(); }
     if (name === "chart") { chart.open(); }
     schedulePoll(0);
@@ -1516,6 +1529,115 @@
       "If it finds none, it comes back as " + wifi.ap_name + " a few minutes later.", after);
   };
   setInterval(function () { if (tab === "setup" && !document.hidden) { loadWifi(); } }, 20000);
+
+  /* ---------- software update ---------- */
+  var upd = { busy: 0, from: "", checking: false };
+  var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  function fmtDay(iso) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || "");
+    return m ? Number(m[3]) + " " + MONTHS[Number(m[2]) - 1] + " " + m[1] : "";
+  }
+  function versionText(v) {
+    if (!v || !v.commit) { return "unknown version"; }
+    var day = fmtDay(v.date);
+    return (day ? day + " (" + v.commit + ")" : v.commit);
+  }
+  function updateNote(text, warn) {
+    var note = $("update-note");
+    note.textContent = text || ""; note.className = "note" + (warn ? " warn" : "");
+    note.style.display = text ? "" : "none";
+  }
+  function updateOffer(found) {
+    var list = $("update-changes"), show = !!(found && found.available);
+    list.innerHTML = "";
+    if (show) {
+      (found.changes || []).forEach(function (line) {
+        var li = document.createElement("li"); li.textContent = line; list.appendChild(li);
+      });
+    }
+    list.style.display = show && list.children.length ? "" : "none";
+    $("update-apply").style.display = show ? "" : "none";
+  }
+  function updateButtons(off) {
+    $("update-check").disabled = off; $("update-apply").disabled = off;
+  }
+  var UPDATE_STEPS = {
+    checking: "Looking up the latest version.",
+    downloading: "Downloading the update.",
+    installing: "Installing. This can take several minutes. Do not unplug StarNudge.",
+    restarting: "Restarting on the new version. Give it about a minute. This page picks up again by itself."
+  };
+  function showUpdate(r) {
+    var v = r.installed || {};
+    $("update-version").textContent = "Installed: " + versionText(v) +
+      (v.base ? ", built on PiFinder " + v.base : "") + ".";
+    var p = r.progress || {}, last = r.last || {};
+    if (p.running) {
+      upd.busy = upd.busy || Date.now(); updateButtons(true); updateOffer(null);
+      updateNote(UPDATE_STEPS[p.step] || "Updating.", true);
+      return;
+    }
+    if (p.error && upd.busy) {
+      upd.busy = 0; updateButtons(false); updateNote(p.error, true); return;
+    }
+    if (last.state === "pending" || last.state === "applying") {
+      upd.busy = upd.busy || Date.now(); updateButtons(true); updateOffer(null);
+      updateNote(last.text, true);
+      return;
+    }
+    if (upd.busy) {
+      /* The software is back after the restart */
+      upd.busy = 0; updateButtons(false);
+      if (last.state === "ok" && v.commit !== upd.from) {
+        updateNote("Updated. StarNudge is now on " + versionText(v) + ".", false);
+      } else { updateNote(last.text || "The update did not finish. StarNudge is on " + versionText(v) + ".", true); }
+      return;
+    }
+    if (!upd.checking && (last.state === "rolled-back" || last.state === "stuck") && $("update-apply").style.display === "none") {
+      updateNote(last.text, true);
+    }
+  }
+  function loadUpdate() {
+    api("/sn/update", undefined, 8000).then(showUpdate).catch(function () {
+      if (upd.busy) { updateNote(UPDATE_STEPS.restarting, true); }
+    });
+  }
+  $("update-check").onclick = function () {
+    if (upd.busy || upd.checking) { return; }
+    upd.checking = true; updateButtons(true); updateOffer(null);
+    updateNote("Checking. This can take up to a minute.", false);
+    api("/sn/update", { action: "check" }, 120000).then(function (found) {
+      upd.checking = false; updateButtons(false);
+      if (found.available) {
+        updateNote("An update is available, published " + fmtDay(found.latest.date) + ":", false);
+        updateOffer(found);
+      } else if (found.blocked) {
+        updateNote(found.blocked, true);
+      } else {
+        updateNote("StarNudge is up to date.", false);
+      }
+    }).catch(function (err) {
+      upd.checking = false; updateButtons(false);
+      updateNote(err.name === "AbortError" ? "The check took too long. Try again." : err.message, true);
+    });
+  };
+  $("update-apply").onclick = function () {
+    if (upd.busy) { return; }
+    if (!window.confirm("Install the update now? StarNudge restarts when it is done, which takes about a minute. " +
+        "Do not unplug it while it updates.")) { return; }
+    var shown = /\(([0-9a-f]+)\)/.exec($("update-version").textContent);
+    upd.from = shown ? shown[1] : "";
+    updateButtons(true);
+    api("/sn/update", { action: "apply" }).then(function () {
+      upd.busy = Date.now(); updateOffer(null);
+      updateNote(UPDATE_STEPS.checking, true);
+      loadUpdate();
+    }).catch(function (err) { updateButtons(false); updateNote(err.message, true); });
+  };
+  setInterval(function () {
+    if (upd.busy && Date.now() - upd.busy > 1800000) { upd.busy = 0; updateButtons(false); }
+    if (upd.busy) { loadUpdate(); }
+  }, 3000);
 
   /* ---------- power ---------- */
   function power(action, question, done) {

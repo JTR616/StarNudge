@@ -9,6 +9,7 @@ the form it expects.
 """
 
 import datetime
+import json
 import time
 
 import numpy as np
@@ -1662,3 +1663,131 @@ def test_the_push_to_numbers_use_the_pifinders_decimals(sn):
     assert "decimals = 2 if value < 1 else 1" in open(ui_utils.__file__).read()
     # The device sends hundredths, so a hundredth shown is one it measured
     assert 'out["d_az"] = round(float(d_az), 2)' in open(starnudge_web.__file__).read()
+
+
+# --------------------------------------------------------------------------- #
+# Software update (the logic itself is tested in test_starnudge_update.py)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def update_kit(wifi_kit, monkeypatch, tmp_path):
+    """The web kit with the update's git work replaced by stand-ins."""
+    from PiFinder import starnudge_update
+
+    installed = {
+        "commit": "0123abcd",
+        "date": "2026-12-11",
+        "branch": "starnudge",
+        "base": "2.6.4",
+    }
+    monkeypatch.setattr(starnudge_update, "installed", lambda repo=None: installed)
+    monkeypatch.setattr(starnudge_update, "MARKER_FILE", str(tmp_path / "update.json"))
+    monkeypatch.setattr(starnudge_update, "_updater", None)
+    wifi_kit.update = starnudge_update
+    return wifi_kit
+
+
+@pytest.mark.unit
+def test_update_status_reports_the_installed_version(update_kit):
+    report = update_kit.client.get("/sn/update").get_json()
+    assert report["installed"]["commit"] == "0123abcd"
+    assert report["installed"]["base"] == "2.6.4"
+    assert report["progress"] == {"running": False, "step": "", "error": ""}
+    assert report["last"]["text"] == ""
+
+
+@pytest.mark.unit
+def test_update_check_passes_on_what_was_found(update_kit, monkeypatch):
+    found = {
+        "available": True,
+        "behind": 1,
+        "blocked": "",
+        "changes": ["a fix"],
+        "latest": {"commit": "89abcdef", "date": "2026-12-12"},
+        "target": "89abcdef" * 5,
+    }
+    monkeypatch.setattr(update_kit.update, "check", lambda: dict(found))
+    answer = update_kit.client.post("/sn/update", json={"action": "check"})
+    assert answer.status_code == 200
+    body = answer.get_json()
+    assert body["available"] is True and body["changes"] == ["a fix"]
+    assert "target" not in body
+
+
+@pytest.mark.unit
+def test_update_check_failure_reaches_the_page_in_words(update_kit, monkeypatch):
+    def no_internet():
+        raise update_kit.update.UpdateError("Could not reach GitHub.")
+
+    monkeypatch.setattr(update_kit.update, "check", no_internet)
+    answer = update_kit.client.post("/sn/update", json={"action": "check"})
+    assert answer.status_code == 400
+    assert answer.get_json()["error"] == "Could not reach GitHub."
+
+
+@pytest.mark.unit
+def test_update_apply_runs_in_the_background_and_restarts_the_software(
+    update_kit, monkeypatch
+):
+    ran = []
+
+    class Stub:
+        def begin(self, restart):
+            ran.append("begin")
+            restart()
+            return True
+
+    monkeypatch.setattr(update_kit.update, "updater", lambda: Stub())
+    answer = update_kit.client.post("/sn/update", json={"action": "apply"})
+    assert answer.status_code == 200 and answer.get_json() == {"started": True}
+    assert ran == ["begin"]
+    # The software restarts, not the whole device
+    assert update_kit.did == ["software"]
+
+
+@pytest.mark.unit
+def test_update_apply_is_refused_while_one_is_running(update_kit, monkeypatch):
+    class Busy:
+        def begin(self, restart):
+            return False
+
+    monkeypatch.setattr(update_kit.update, "updater", lambda: Busy())
+    answer = update_kit.client.post("/sn/update", json={"action": "apply"})
+    assert answer.status_code == 400
+    assert "already running" in answer.get_json()["error"]
+    assert update_kit.did == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("body", [{}, {"action": "downgrade"}, {"action": None}])
+def test_update_rejects_unknown_actions(update_kit, body):
+    answer = update_kit.client.post("/sn/update", json=body)
+    assert answer.status_code == 400
+    assert update_kit.did == []
+
+
+@pytest.mark.unit
+def test_update_changes_must_be_json(update_kit):
+    assert (
+        update_kit.client.post("/sn/update", data={"action": "apply"}).status_code
+        == 415
+    )
+    assert update_kit.did == []
+
+
+@pytest.mark.unit
+def test_update_status_says_when_the_last_update_was_undone(update_kit, tmp_path):
+    (tmp_path / "update.json").write_text(
+        json.dumps({"state": "rolled-back", "from": "a" * 40, "to": "b" * 40})
+    )
+    last = update_kit.client.get("/sn/update").get_json()["last"]
+    assert last["state"] == "rolled-back" and "was undone" in last["text"]
+
+
+@pytest.mark.unit
+def test_the_setup_tab_has_the_software_section(sn):
+    page = sn.client.get("/go").get_data(as_text=True)
+    for piece in ('id="update-version"', 'id="update-check"', 'id="update-apply"'):
+        assert piece in page
+    assert "Check for updates" in page

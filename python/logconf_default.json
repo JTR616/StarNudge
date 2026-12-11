@@ -73,6 +73,13 @@
             "level": "INFO"
         },
 
+        ////// StarNudge: software updates from the phone page.
+        // An update restarts the software and may be undone; both have to
+        // be in the log.
+        "StarNudge.Update": {
+            "level": "INFO"
+        },
+
         /////////////////////////////////////////////////////////////////
         ////// On-disk caches (Hipparcos pickle, catalog composite pickle)
         "Plot": {
