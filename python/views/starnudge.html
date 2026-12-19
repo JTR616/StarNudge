@@ -202,6 +202,14 @@
       </div>
       <canvas id="bull" width="680" height="680"></canvas>
       <div id="go-status"></div>
+      <div id="sync-box" style="display:none;margin-bottom:14px">
+        <button class="btn" id="sync" style="width:100%">Sync on this target</button>
+        <p class="note" style="margin-bottom:0">Centred in the eyepiece? Sync re-aligns StarNudge on it. Best on a bright star or planet at high power.</p>
+      </div>
+      <p class="note" id="sync-msg" style="display:none"></p>
+      <div id="sync-undo-box" style="display:none;margin-bottom:14px">
+        <button class="btn" id="sync-undo" style="width:100%">Undo sync</button>
+      </div>
       <div class="row">
         <button class="btn" data-tab="find">Change target</button>
         <button class="btn" id="clear">Clear</button>
@@ -768,8 +776,59 @@
         (t.alt !== null ? " · target " + Math.round(t.alt) + "° up" : "");
     }
     $("go-status").textContent = msg;
+    renderSync(t, status, stale);
     drawBull(t);
   }
+  /* ---------- sync: re-align on the target in the eyepiece ---------- */
+  var sync = { busy: false, key: null };
+  function syncMsg(text, warn) {
+    var el = $("sync-msg");
+    el.textContent = text || ""; el.className = "note" + (warn ? " warn" : "");
+    el.style.display = text ? "" : "none";
+  }
+  function renderSync(t, status, stale) {
+    var sy = state.sync || {};
+    /* A message about one target says nothing about the next */
+    if (sync.key !== t.key) { sync.key = t.key; if (!sync.busy) { syncMsg("", false); } }
+    var near = t.sep !== null && t.sep !== undefined && t.sep <= (sy.within || 2);
+    var current = status === "locked" || status === "tracking" || status === "checking";
+    $("sync-box").style.display = sy.available && near && current && !stale ? "block" : "none";
+    /* Only a telescope that is sitting still can be synced */
+    $("sync").disabled = sync.busy || status !== "locked";
+    $("sync-undo-box").style.display = sy.can_undo ? "block" : "none";
+    $("sync-undo").disabled = sync.busy;
+  }
+  function doSync(force) {
+    sync.busy = true; $("sync").disabled = true;
+    syncMsg("Syncing. Hold the telescope still.", false);
+    api("/sn/sync", { action: "sync", force: !!force }, 15000).then(function (r) {
+      sync.busy = false;
+      if (r.confirm) {
+        if (window.confirm(r.message + "\n\nSync anyway?")) { doSync(true); } else { syncMsg("", false); }
+        return;
+      }
+      syncMsg("Synced. The alignment moved " + fmtDeg(r.shift) + ".", false);
+      schedulePoll(0);
+    }).catch(function (err) {
+      sync.busy = false;
+      syncMsg(err.name === "AbortError" ? "The sync took too long. Try again." : err.message, true);
+      schedulePoll(0);
+    });
+  }
+  $("sync").onclick = function () {
+    var t = state.target;
+    if (!t || sync.busy) { return; }
+    if (!window.confirm("Is " + t.title + " centred in your eyepiece?\n\n" +
+        "Sync re-aligns StarNudge on it. You can undo it afterwards.")) { return; }
+    doSync(false);
+  };
+  $("sync-undo").onclick = function () {
+    if (sync.busy) { return; }
+    sync.busy = true;
+    api("/sn/sync", { action: "undo" }).then(function () {
+      sync.busy = false; syncMsg("Sync undone. The earlier alignment is back.", false); schedulePoll(0);
+    }).catch(function (err) { sync.busy = false; syncMsg(err.message, true); schedulePoll(0); });
+  };
   /* The object's photograph, fetched once per target */
   var picKey = null;
   function showPicture(t) {

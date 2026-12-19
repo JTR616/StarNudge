@@ -22,6 +22,7 @@ interface. This module adds that interface to PiFinder's web server:
 * ``/sn/focus``      focus quality (HFD) of the latest frame
 * ``/sn/camera/mode`` daylight / night exposure, for daytime alignment
 * ``/sn/align``      tell the finder where the telescope is pointing in the frame
+* ``/sn/sync``       re-align on the target, once it is centred in the eyepiece
 * ``/sn/power``      clean shutdown / restart
 * ``/sn/sensor``     motion sensor: status, and switching it on or off
 * ``/sn/wifi``       Wi-Fi mode (access point or client): status, and switching
@@ -55,6 +56,7 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import sqlite3
 import threading
@@ -75,6 +77,7 @@ from PiFinder import (
 )
 from PiFinder.calc_utils import sf_utils
 from PiFinder.obj_types import OBJ_TYPES
+from PiFinder.types.positioning import AlignCancel, AlignOnRaDec
 
 logger = logging.getLogger("StarNudge.Web")
 
@@ -155,6 +158,14 @@ _FAILED_GRACE_SECONDS = 2.0
 _STALL_SECONDS = 60.0
 _MAX_QUERY_LENGTH = 64
 _CAMERA_NATIVE = 512
+# Sync: re-aligning on the target once it is centred in the eyepiece.
+# The page offers it within _SYNC_SHOW_DEG of the target. A sync that would
+# move the alignment further than _SYNC_ASK_DEG is almost always the wrong
+# object in the eyepiece, so it has to be asked for a second time. The solver
+# answers on its next solve; _SYNC_WAIT_SECONDS is several frames.
+_SYNC_SHOW_DEG = 2.0
+_SYNC_ASK_DEG = 2.0
+_SYNC_WAIT_SECONDS = 6.0
 # "Near here": how wide a circle around the current pointing may be asked for,
 # the lowest an object may sit and still be offered, and how many to list.
 _NEAR_RADII = (10.0, 20.0, 40.0)
@@ -510,6 +521,10 @@ class StarNudgeWeb:
         self._day_until = 0.0
         self._options: Tuple[float, Dict[str, Any]] = (0.0, {})
         self._started = time.time()
+        # The alignment point a Sync replaced, (Y, X), for Undo. Kept only
+        # while the software runs.
+        self._sync_undo: Optional[Tuple[float, float]] = None
+        self._sync_lock = threading.Lock()
 
     def _option(self, name: str, default: Any = None) -> Any:
         """A config option, re-read from disk at most every few seconds (the
@@ -1006,6 +1021,11 @@ class StarNudgeWeb:
             "camera": {
                 "available": self.server.camera_image is not None,
                 "day_mode": self._day_until > time.time(),
+            },
+            "sync": {
+                "available": self._sync_available(),
+                "within": _SYNC_SHOW_DEG,
+                "can_undo": self._sync_undo is not None,
             },
         }
 
@@ -1569,11 +1589,153 @@ class StarNudgeWeb:
         if snap:
             x, y = self._snap_to_star(x, y)
         target_pixel = (y, x)  # stored (Y, X), as the solver expects
+        self._store_target_pixel(target_pixel)
+        # A deliberate alignment replaces whatever a Sync could have undone
+        self._sync_undo = None
+        return {"x": round(x, 1), "y": round(y, 1)}
+
+    # -- sync: re-align on the target in the eyepiece ------------------------ #
+
+    def _sync_available(self) -> bool:
+        return (
+            getattr(self.server, "align_command_queue", None) is not None
+            and getattr(self.server, "align_response_queue", None) is not None
+        )
+
+    def _store_target_pixel(self, target_pixel: Tuple[float, float]) -> None:
+        """Save an alignment point, (Y, X), the way ``align`` does."""
         cfg = config.Config()
         cfg.save_target_pixel(target_pixel)
         self.shared_state.set_target_pixel(target_pixel)
         self.server.ui_queue.put("reload_config")
-        return {"x": round(x, 1), "y": round(y, 1)}
+
+    def _ask_solver_for_pixel(self, ra: float, dec: float) -> Optional[Tuple]:
+        """Where a sky position falls in the camera frame, as (Y, X), worked
+        out by the solver on its next solve. None if no solve came in time.
+
+        This is the same request PiFinder's own align screen makes
+        (``ui.align.align_on_radec``)."""
+        commands = self.server.align_command_queue
+        replies = self.server.align_response_queue
+        while True:  # drop any reply left over from an earlier request
+            try:
+                replies.get(block=False)
+            except queue.Empty:
+                break
+        # The solver treats an RA or Dec of exactly 0 as "no request"
+        commands.put(AlignOnRaDec(ra=ra or 1e-6, dec=dec or 1e-6))
+        try:
+            reply = replies.get(timeout=_SYNC_WAIT_SECONDS)
+        except queue.Empty:
+            commands.put(AlignCancel())
+            return None
+        return reply.as_target_pixel()
+
+    def _solved_since(self, moment: float) -> bool:
+        """Whether a camera frame taken after ``moment`` has been solved."""
+        try:
+            solved = self.shared_state.solution().last_solve_success
+        except Exception:
+            return False
+        return bool(solved) and solved > moment
+
+    def sync(self, force: bool = False) -> Dict:
+        """Re-align on the current target: the user has it centred in the
+        eyepiece, so wherever it falls in the camera frame is where the
+        telescope points. Keeps the alignment it replaces, for ``sync_undo``.
+
+        Returns ``{"confirm": True, ...}`` without changing anything when the
+        sync would move the alignment a long way and ``force`` is not set."""
+        if not self._sync_available():
+            raise ValueError("Sync is not available on this device")
+        if self.target is None:
+            raise ValueError("Choose a target first")
+        with self._sync_lock:
+            try:
+                solution = self.shared_state.solution()
+            except Exception:
+                solution = None
+            if solution is None or not solution.has_pointing():
+                raise ValueError(
+                    "StarNudge has not found the stars yet. Hold still on open sky."
+                )
+            source = solution.solve_source.value if solution.solve_source else None
+            status = self._fix_status(source, self._fix_age(solution, time.time()))
+            if status != "locked":
+                # A motion-sensor estimate means the telescope is moving, and
+                # the next camera frame would not be of the centred object
+                raise ValueError(
+                    "Hold the telescope still until it says Locked on, then sync."
+                )
+            target = self._target_state(self._now(), self._location(), solution)
+            if target is None or target.get("sep") is None:
+                raise ValueError("Could not work out where the target is")
+            title = target.get("title") or "The target"
+            shift = float(target["sep"])
+            if shift > _SYNC_ASK_DEG and not force:
+                return {
+                    "confirm": True,
+                    "shift": round(shift, 2),
+                    "message": (
+                        f"StarNudge thinks {title} is {shift:.1f}\u00b0 from where "
+                        "the telescope points. Syncing would move the alignment "
+                        "that far. Check the right object is in the eyepiece."
+                    ),
+                }
+            out_of_view = (
+                f"{title} is not in the camera's view, so it cannot be "
+                "the object in the eyepiece. Nothing was changed."
+            )
+            asked = time.time()
+            pixel = self._ask_solver_for_pixel(
+                float(target["ra"]), float(target["dec"])
+            )
+            if pixel is None:
+                # The solver stays silent in two cases: no frame solved while
+                # we waited, or one did and the target is outside it
+                if self._solved_since(asked):
+                    raise ValueError(out_of_view)
+                raise ValueError(
+                    "No fresh picture of the stars in time. Hold still and try again."
+                )
+            y, x = float(pixel[0]), float(pixel[1])
+            if not (0 <= x <= _CAMERA_NATIVE and 0 <= y <= _CAMERA_NATIVE):
+                raise ValueError(out_of_view)
+            try:
+                previous = self.shared_state.target_pixel()
+                previous = (float(previous[0]), float(previous[1]))
+            except Exception:
+                previous = None
+            self._store_target_pixel((y, x))
+            self._sync_undo = previous
+            logger.info(
+                "Sync on %s: alignment moved %.2f deg, to pixel (%.1f, %.1f)",
+                title,
+                shift,
+                x,
+                y,
+            )
+            return {
+                "synced": True,
+                "shift": round(shift, 2),
+                "x": round(x, 1),
+                "y": round(y, 1),
+                "can_undo": previous is not None,
+            }
+
+    def sync_undo(self) -> Dict:
+        """Put back the alignment the last Sync replaced."""
+        with self._sync_lock:
+            previous = self._sync_undo
+            if previous is None:
+                raise ValueError("There is no sync to undo")
+            self._store_target_pixel(previous)
+            self._sync_undo = None
+            return {
+                "undone": True,
+                "x": round(previous[1], 1),
+                "y": round(previous[0], 1),
+            }
 
     def _snap_to_star(self, x: float, y: float, radius: int = 14):
         """Move a tap onto the centre of the brightest thing next to it."""
@@ -1783,6 +1945,13 @@ def register_starnudge_routes(app, server_instance) -> StarNudgeWeb:
         if request.method == "POST":
             return _guard(lambda: web.run_update(_body().get("action")))
         return _guard(web.update)
+
+    @app.route("/sn/sync", methods=["POST"])
+    def sn_sync():
+        body = _body()
+        if body.get("action") == "undo":
+            return _guard(web.sync_undo)
+        return _guard(lambda: web.sync(force=bool(body.get("force"))))
 
     @app.route("/sn/align", methods=["POST"])
     def sn_align():

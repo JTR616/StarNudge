@@ -280,11 +280,16 @@ class Server:
         is_debug=False,
         camera_image=None,
         camera_command_queue=None,
+        align_command_queue=None,
+        align_response_queue=None,
     ):
         # Optional handles used by the StarNudge phone page (focus and
         # alignment views); None when the server runs standalone or in tests.
         self.camera_image = camera_image
         self.camera_command_queue = camera_command_queue
+        # The solver's alignment queues, for the phone page's Sync
+        self.align_command_queue = align_command_queue
+        self.align_response_queue = align_response_queue
         self.version_txt = f"{utils.pifinder_dir}/version.txt"
         self.keyboard_queue = keyboard_queue or multiprocessing.Queue()
         self.ui_queue = ui_queue or multiprocessing.Queue()
@@ -1536,6 +1541,8 @@ def run_server(
     verbose=False,
     camera_image=None,
     camera_command_queue=None,
+    align_command_queue=None,
+    align_response_queue=None,
 ):
     MultiprocLogging.configurer(log_queue)
     server = Server(
@@ -1546,6 +1553,8 @@ def run_server(
         verbose,
         camera_image=camera_image,
         camera_command_queue=camera_command_queue,
+        align_command_queue=align_command_queue,
+        align_response_queue=align_response_queue,
     )
     server.run()
 

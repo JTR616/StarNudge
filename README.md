@@ -26,6 +26,13 @@ What StarNudge changes (branch `starnudge`):
   figures and star names over the live camera picture. The browser does the
   drawing; the device sends the sky once (`astro_data/starnudge_sky.json.gz`,
   built by `python -m PiFinder.starnudge_chart`).
+* **Sync on the Go tab.** With a target chosen, a camera lock and the target
+  within 2 degrees, the Go tab offers "Sync on this target": centre the object
+  in the eyepiece, press it, and StarNudge re-aligns on it (it asks the solver
+  where that object falls in the camera frame and saves that as the alignment
+  point, exactly as the Align screen does). It asks before changing anything,
+  refuses while the telescope is moving or when the object is not in the
+  camera's view, and "Undo sync" puts the previous alignment back.
 * **No GPS, keypad or screen needed.** The phone supplies the time; the location
   is a saved site. PiFinder's own menus stay available on the Remote page.
 * **Fits a 1 GB Raspberry Pi 4.** The 131,000-entry WDS double-star catalog is

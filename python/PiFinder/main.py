@@ -537,6 +537,10 @@ def main(
             kwargs={
                 "camera_image": camera_image,
                 "camera_command_queue": camera_command_queue,
+                # StarNudge: lets the phone page's Sync ask the solver where
+                # a sky position falls in the camera frame
+                "align_command_queue": alignment_command_queue,
+                "align_response_queue": alignment_response_queue,
             },
         )
         server_process.start()

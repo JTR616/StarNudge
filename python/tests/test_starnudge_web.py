@@ -1791,3 +1791,258 @@ def test_the_setup_tab_has_the_software_section(sn):
     for piece in ('id="update-version"', 'id="update-check"', 'id="update-apply"'):
         assert piece in page
     assert "Check for updates" in page
+
+
+# --------------------------------------------------------------------------- #
+# Sync: re-align on the target once it is centred in the eyepiece
+#
+# The solver itself (which works out where a sky position falls in the camera
+# frame) is a stand-in here: these tests pin what the page asks it, when it
+# refuses to ask, and what is saved and can be undone.
+# --------------------------------------------------------------------------- #
+
+
+class FakeSolver:
+    """Stands in for the solver's alignment queues. Each request it is sent
+    is answered with ``pixel`` as (Y, X), unless ``answers`` is False."""
+
+    def __init__(self, pixel=(240.0, 270.0), answers=True):
+        import queue as _queue
+
+        self.pixel = pixel
+        self.answers = answers
+        self.sent = []
+        self.replies = _queue.Queue()
+
+    def put(self, command):
+        from PiFinder.types.positioning import AlignedResult, AlignOnRaDec
+
+        self.sent.append(command)
+        if self.answers and isinstance(command, AlignOnRaDec):
+            self.replies.put(
+                AlignedResult(y_target=self.pixel[0], x_target=self.pixel[1])
+            )
+
+
+@pytest.fixture
+def sync_kit(sn, monkeypatch):
+    solver = FakeSolver()
+    sn.server.align_command_queue = solver
+    sn.server.align_response_queue = solver.replies
+    monkeypatch.setattr(starnudge_web, "_SYNC_WAIT_SECONDS", 0.2)
+    sn.solver = solver
+    return sn
+
+
+def near_m31(offset_deg=0.3, source="CAM", fix_age=0.5):
+    """A pointing ``offset_deg`` north of M31."""
+    return pointing_at(M31_RA, M31_DEC + offset_deg, source, fix_age=fix_age)
+
+
+def requests_sent(kit):
+    from PiFinder.types.positioning import AlignOnRaDec
+
+    return [c for c in kit.solver.sent if isinstance(c, AlignOnRaDec)]
+
+
+@pytest.mark.unit
+def test_sync_is_offered_only_when_the_solver_can_be_asked(sn, sync_kit):
+    state = aim_at_m31(sync_kit, near_m31())
+    assert state["sync"] == {"available": True, "within": 2.0, "can_undo": False}
+    sync_kit.server.align_command_queue = None
+    assert sync_kit.client.get("/sn/state").get_json()["sync"]["available"] is False
+    answer = sync_kit.client.post("/sn/sync", json={"action": "sync"})
+    assert answer.status_code == 400 and "not available" in answer.get_json()["error"]
+
+
+@pytest.mark.unit
+def test_sync_saves_where_the_target_falls_in_the_frame(sync_kit):
+    aim_at_m31(sync_kit, near_m31(0.3))
+    answer = sync_kit.client.post("/sn/sync", json={"action": "sync"})
+    assert answer.status_code == 200
+    body = answer.get_json()
+    assert body["synced"] is True and body["can_undo"] is True
+    assert body["shift"] == pytest.approx(0.3, abs=0.01)
+    assert (body["x"], body["y"]) == (270.0, 240.0)
+    # The solver was asked about the target itself, once
+    (request,) = requests_sent(sync_kit)
+    assert request.ra == pytest.approx(M31_RA, abs=0.05)
+    assert request.dec == pytest.approx(M31_DEC, abs=0.05)
+    # Saved the way a manual alignment is: (Y, X), to the card and live
+    assert sync_kit.state.pixel == (240.0, 270.0)
+    assert config.Config().active_target_pixel() == (240.0, 270.0)
+    assert "reload_config" in sync_kit.ui.messages
+    assert sync_kit.client.get("/sn/state").get_json()["sync"]["can_undo"] is True
+
+
+@pytest.mark.unit
+def test_sync_can_be_undone_once(sync_kit):
+    sync_kit.client.post("/sn/align", json={"x": 250, "y": 262, "snap": False})
+    aim_at_m31(sync_kit, near_m31(0.3))
+    sync_kit.client.post("/sn/sync", json={"action": "sync"})
+    assert sync_kit.state.pixel == (240.0, 270.0)
+
+    answer = sync_kit.client.post("/sn/sync", json={"action": "undo"})
+    assert answer.status_code == 200
+    assert answer.get_json() == {"undone": True, "x": 250.0, "y": 262.0}
+    assert sync_kit.state.pixel == (262.0, 250.0)
+    assert config.Config().active_target_pixel() == (262.0, 250.0)
+    assert sync_kit.client.get("/sn/state").get_json()["sync"]["can_undo"] is False
+
+    again = sync_kit.client.post("/sn/sync", json={"action": "undo"})
+    assert again.status_code == 400 and "no sync to undo" in again.get_json()["error"]
+    assert sync_kit.state.pixel == (262.0, 250.0)
+
+
+@pytest.mark.unit
+def test_a_manual_alignment_clears_the_undo(sync_kit):
+    aim_at_m31(sync_kit, near_m31(0.3))
+    sync_kit.client.post("/sn/sync", json={"action": "sync"})
+    sync_kit.client.post("/sn/align", json={"x": 300, "y": 200, "snap": False})
+    assert sync_kit.client.get("/sn/state").get_json()["sync"]["can_undo"] is False
+    assert sync_kit.client.post("/sn/sync", json={"action": "undo"}).status_code == 400
+    assert sync_kit.state.pixel == (200.0, 300.0)
+
+
+@pytest.mark.unit
+def test_sync_needs_a_target(sync_kit):
+    sync_kit.state.solution = lambda: near_m31()
+    answer = sync_kit.client.post("/sn/sync", json={"action": "sync"})
+    assert answer.status_code == 400 and "target" in answer.get_json()["error"]
+    assert requests_sent(sync_kit) == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "estimate, words",
+    [
+        (None, "not found the stars"),
+        (near_m31(source="IMU"), "Hold the telescope still"),  # being pushed
+        (near_m31(source="CAM_FAILED", fix_age=3.0), "Hold the telescope still"),
+        (near_m31(fix_age=30.0), "Hold the telescope still"),  # lost the stars
+    ],
+)
+def test_sync_only_from_a_current_camera_lock(sync_kit, estimate, words):
+    aim_at_m31(sync_kit, near_m31())
+    sync_kit.state.solution = lambda: estimate
+    answer = sync_kit.client.post("/sn/sync", json={"action": "sync"})
+    assert answer.status_code == 400 and words in answer.get_json()["error"]
+    assert requests_sent(sync_kit) == []
+    assert sync_kit.state.pixel == (256.0, 256.0)
+
+
+@pytest.mark.unit
+def test_a_sync_that_moves_the_alignment_far_must_be_asked_for_twice(sync_kit):
+    aim_at_m31(sync_kit, near_m31(3.0))
+    answer = sync_kit.client.post("/sn/sync", json={"action": "sync"})
+    assert answer.status_code == 200
+    body = answer.get_json()
+    assert body["confirm"] is True and body["shift"] == pytest.approx(3.0, abs=0.01)
+    assert "M 31" in body["message"] and "3.0" in body["message"]
+    assert "\u2014" not in body["message"]
+    # Nothing was asked of the solver and nothing changed
+    assert requests_sent(sync_kit) == []
+    assert sync_kit.state.pixel == (256.0, 256.0)
+
+    forced = sync_kit.client.post("/sn/sync", json={"action": "sync", "force": True})
+    assert forced.get_json()["synced"] is True
+    assert sync_kit.state.pixel == (240.0, 270.0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("pixel", [(-1.0, -1.0), (600.0, 256.0), (256.0, -3.0)])
+def test_a_target_outside_the_camera_frame_is_refused(sync_kit, pixel):
+    sync_kit.solver.pixel = pixel
+    aim_at_m31(sync_kit, near_m31())
+    answer = sync_kit.client.post("/sn/sync", json={"action": "sync"})
+    assert answer.status_code == 400
+    assert "not in the camera's view" in answer.get_json()["error"]
+    assert sync_kit.state.pixel == (256.0, 256.0)
+    assert sync_kit.client.get("/sn/state").get_json()["sync"]["can_undo"] is False
+
+
+@pytest.mark.unit
+def test_sync_gives_up_when_no_solve_comes(sync_kit):
+    from PiFinder.types.positioning import AlignCancel
+
+    sync_kit.solver.answers = False
+    aim_at_m31(sync_kit, near_m31())
+    answer = sync_kit.client.post("/sn/sync", json={"action": "sync"})
+    assert answer.status_code == 400 and "try again" in answer.get_json()["error"]
+    # The request is withdrawn so a later solve does not answer it
+    assert isinstance(sync_kit.solver.sent[-1], AlignCancel)
+    assert sync_kit.state.pixel == (256.0, 256.0)
+
+
+@pytest.mark.unit
+def test_a_solve_with_no_answer_means_the_target_is_outside_the_frame(sync_kit):
+    """The solver sends nothing back when the target is not in the frame it
+    solved, so silence after a fresh solve is reported as that."""
+    sync_kit.solver.answers = False
+    aim_at_m31(sync_kit, near_m31())
+    later = near_m31()
+    later.last_solve_success = time.time() + 60  # a frame solved after asking
+    real_put = sync_kit.solver.put
+
+    def put(command):
+        real_put(command)
+        sync_kit.state.solution = lambda: later
+
+    sync_kit.solver.put = put
+    answer = sync_kit.client.post("/sn/sync", json={"action": "sync"})
+    assert answer.status_code == 400
+    assert "not in the camera's view" in answer.get_json()["error"]
+    assert sync_kit.state.pixel == (256.0, 256.0)
+
+
+@pytest.mark.unit
+def test_sync_ignores_an_answer_left_over_from_before(sync_kit):
+    from PiFinder.types.positioning import AlignedResult
+
+    sync_kit.solver.replies.put(AlignedResult(y_target=10.0, x_target=20.0))
+    aim_at_m31(sync_kit, near_m31())
+    sync_kit.client.post("/sn/sync", json={"action": "sync"})
+    assert sync_kit.state.pixel == (240.0, 270.0)
+
+
+@pytest.mark.unit
+def test_sync_never_sends_the_solver_a_zero_coordinate(sync_kit):
+    """The solver reads RA or Dec of exactly 0 as "no request"."""
+    sync_kit.web._ask_solver_for_pixel(0.0, 0.0)
+    (request,) = requests_sent(sync_kit)
+    assert request.ra != 0 and request.dec != 0
+    assert abs(request.ra) < 1e-3 and abs(request.dec) < 1e-3
+
+
+@pytest.mark.unit
+def test_sync_changes_must_be_json(sync_kit):
+    aim_at_m31(sync_kit, near_m31())
+    assert sync_kit.client.post("/sn/sync", data={"action": "sync"}).status_code == 415
+    assert sync_kit.state.pixel == (256.0, 256.0)
+
+
+@pytest.mark.unit
+def test_the_web_server_is_handed_the_alignment_queues():
+    commands, replies = RecordingQueue(), RecordingQueue()
+    server = server_module.Server(
+        shared_state=FakeState(),
+        align_command_queue=commands,
+        align_response_queue=replies,
+    )
+    assert server.align_command_queue is commands
+    assert server.align_response_queue is replies
+    assert server_module.Server(shared_state=FakeState()).align_command_queue is None
+
+
+@pytest.mark.unit
+def test_the_go_tab_has_the_sync_controls(sn):
+    page = sn.client.get("/go").get_data(as_text=True)
+    for piece in (
+        'id="sync"',
+        'id="sync-undo"',
+        'id="sync-msg"',
+        "Sync on this target",
+    ):
+        assert piece in page
+    # Only a telescope sitting still can be synced
+    assert '$("sync").disabled = sync.busy || status !== "locked"' in page
