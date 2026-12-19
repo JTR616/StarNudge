@@ -159,11 +159,13 @@ _STALL_SECONDS = 60.0
 _MAX_QUERY_LENGTH = 64
 _CAMERA_NATIVE = 512
 # Sync: re-aligning on the target once it is centred in the eyepiece.
-# The page offers it within _SYNC_SHOW_DEG of the target. A sync that would
-# move the alignment further than _SYNC_ASK_DEG is almost always the wrong
+# The page offers it only when the turn and tilt numbers it shows are both
+# within _SYNC_SHOW_DEG, so the button never sits under a reading that says
+# the telescope is still well off. A sync that would move the alignment
+# further than _SYNC_ASK_DEG (measured on the sky) is almost always the wrong
 # object in the eyepiece, so it has to be asked for a second time. The solver
 # answers on its next solve; _SYNC_WAIT_SECONDS is several frames.
-_SYNC_SHOW_DEG = 2.0
+_SYNC_SHOW_DEG = 1.0
 _SYNC_ASK_DEG = 2.0
 _SYNC_WAIT_SECONDS = 6.0
 # "Near here": how wide a circle around the current pointing may be asked for,

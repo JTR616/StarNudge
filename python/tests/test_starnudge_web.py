@@ -1848,7 +1848,7 @@ def requests_sent(kit):
 @pytest.mark.unit
 def test_sync_is_offered_only_when_the_solver_can_be_asked(sn, sync_kit):
     state = aim_at_m31(sync_kit, near_m31())
-    assert state["sync"] == {"available": True, "within": 2.0, "can_undo": False}
+    assert state["sync"] == {"available": True, "within": 1.0, "can_undo": False}
     sync_kit.server.align_command_queue = None
     assert sync_kit.client.get("/sn/state").get_json()["sync"]["available"] is False
     answer = sync_kit.client.post("/sn/sync", json={"action": "sync"})
@@ -2044,5 +2044,7 @@ def test_the_go_tab_has_the_sync_controls(sn):
         "Sync on this target",
     ):
         assert piece in page
+    # Offered by the turn and tilt numbers the page shows, not the sky distance
+    assert "Math.abs(t.d_az) <= lim && Math.abs(t.d_alt) <= lim" in page
     # Only a telescope sitting still can be synced
     assert '$("sync").disabled = sync.busy || status !== "locked"' in page

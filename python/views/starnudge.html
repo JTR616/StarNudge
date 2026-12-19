@@ -790,7 +790,12 @@
     var sy = state.sync || {};
     /* A message about one target says nothing about the next */
     if (sync.key !== t.key) { sync.key = t.key; if (!sync.busy) { syncMsg("", false); } }
-    var near = t.sep !== null && t.sep !== undefined && t.sep <= (sy.within || 2);
+    /* Offered only when the turn and tilt numbers on screen are both small */
+    var lim = sy.within || 1;
+    var has = function (v) { return v !== null && v !== undefined; };
+    var near = has(t.d_az) && has(t.d_alt)
+      ? Math.abs(t.d_az) <= lim && Math.abs(t.d_alt) <= lim
+      : has(t.sep) && t.sep <= lim;
     var current = status === "locked" || status === "tracking" || status === "checking";
     $("sync-box").style.display = sy.available && near && current && !stale ? "block" : "none";
     /* Only a telescope that is sitting still can be synced */
