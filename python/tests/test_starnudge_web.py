@@ -9,6 +9,7 @@ the form it expects.
 """
 
 import datetime
+import io
 import json
 import time
 
@@ -2048,3 +2049,68 @@ def test_the_go_tab_has_the_sync_controls(sn):
     assert "Math.abs(t.d_az) <= lim && Math.abs(t.d_alt) <= lim" in page
     # Only a telescope sitting still can be synced
     assert '$("sync").disabled = sync.busy || status !== "locked"' in page
+
+
+# --------------------------------------------------------------------------- #
+# Home screen: a phone can keep the page as an icon and open it full screen
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.unit
+def test_the_page_tells_a_phone_how_to_keep_it_on_the_home_screen(sn):
+    page = sn.client.get("/go").get_data(as_text=True)
+    head = page.split("</head>")[0]
+    for piece in (
+        '<link rel="manifest" href="/sn/manifest.webmanifest">',
+        '<link rel="apple-touch-icon" href="/images/starnudge-icon-180.png">',
+        '<meta name="apple-mobile-web-app-capable" content="yes">',
+        '<meta name="mobile-web-app-capable" content="yes">',
+        '<meta name="apple-mobile-web-app-title" content="StarNudge">',
+        '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">',
+    ):
+        assert piece in head
+    # Under a translucent status bar the header has to start below it
+    assert "viewport-fit=cover" in head
+    assert "calc(10px + env(safe-area-inset-top))" in head
+    # Setup says how, and the line hides itself once opened from the home screen
+    assert 'id="install-tip"' in page and "Add to Home Screen" in page
+    assert '$("install-tip").style.display = "none"' in page
+
+
+@pytest.mark.unit
+def test_the_manifest_describes_a_full_screen_app(sn):
+    answer = sn.client.get("/sn/manifest.webmanifest")
+    assert answer.status_code == 200
+    assert answer.content_type.startswith("application/manifest+json")
+    manifest = json.loads(answer.get_data(as_text=True))
+    assert manifest["name"] == manifest["short_name"] == "StarNudge"
+    assert manifest["display"] == "standalone"
+    # Relative, so the icon opens whichever address the page was added from
+    assert manifest["start_url"] == "/go" and manifest["scope"] == "/"
+    assert manifest["background_color"] == manifest["theme_color"] == "#000000"
+    sizes = {(i["sizes"], i["purpose"]) for i in manifest["icons"]}
+    assert sizes == {
+        ("192x192", "any"),
+        ("192x192", "maskable"),
+        ("512x512", "any"),
+        ("512x512", "maskable"),
+    }
+
+
+@pytest.mark.unit
+def test_every_icon_the_page_names_is_served_at_its_stated_size(sn):
+    from PIL import Image
+
+    manifest = json.loads(
+        sn.client.get("/sn/manifest.webmanifest").get_data(as_text=True)
+    )
+    wanted = {(i["src"], i["sizes"]) for i in manifest["icons"]}
+    wanted.add(("/images/starnudge-icon-180.png", "180x180"))
+    for src, size in wanted:
+        answer = sn.client.get(src)
+        assert answer.status_code == 200, src
+        assert answer.content_type == "image/png"
+        icon = Image.open(io.BytesIO(answer.data))
+        assert "%dx%d" % icon.size == size
+        # No transparency: iPhones paint see-through icon corners black or white
+        assert icon.mode == "RGB"

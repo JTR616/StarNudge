@@ -4,6 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#000000">
+<!-- Lets a phone keep this page on its home screen and open it full screen -->
+<link rel="manifest" href="/sn/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/images/starnudge-icon-180.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/images/starnudge-icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="{{ product }}">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>{{ product }}</title>
 <style>
   :root {
@@ -18,7 +26,8 @@
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
     font-family: -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; font-size: 17px; }
   body { display: flex; flex-direction: column; }
-  header { padding: 10px 14px 8px; border-bottom: 1px solid var(--line);
+  /* Opened from the home screen the page runs under the phone's status bar */
+  header { padding: calc(10px + env(safe-area-inset-top)) 14px 8px; border-bottom: 1px solid var(--line);
     display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   header .brand { font-weight: 700; letter-spacing: .04em; color: var(--bright); margin-right: auto; }
   .chip { border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; font-size: 13px;
@@ -347,6 +356,7 @@
       <a href="/tools">Tools and backup</a>
       <a href="/logs">Logs</a>
     </div>
+    <p class="note" id="install-tip">To keep {{ product }} on your phone's screen like an app: on an iPhone, open this page in Safari, tap Share, then Add to Home Screen. On Android, open the browser menu and choose Add to Home screen.</p>
     <p class="note">{{ product }} is built on <a href="https://github.com/brickbots/PiFinder">PiFinder</a>, open-source software by the PiFinder project and its contributors, licensed GPL-3.0.</p>
   </section>
 </main>
@@ -1723,6 +1733,11 @@
   };
 
   /* ---------- start ---------- */
+  /* Already opened from the home screen: no need to explain how to put it there */
+  if (window.navigator.standalone === true ||
+      (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches)) {
+    $("install-tip").style.display = "none";
+  }
   sendTime();
   setInterval(sendTime, 600000);
   setInterval(function () { if (tab === "find" && !document.hidden) { refreshFind(); } }, 60000);

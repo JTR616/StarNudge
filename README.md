@@ -34,6 +34,13 @@ What StarNudge changes (branch `starnudge`):
   does). It asks before changing anything, refuses while the telescope is
   moving or when the object is not in the camera's view, and "Undo sync" puts
   the previous alignment back.
+* **Lives on the phone's home screen.** The page carries an icon and the
+  settings a phone needs to keep it like an app. On an iPhone: open it in
+  Safari, tap Share, then Add to Home Screen; it then opens full screen with
+  no address bar. On Android: browser menu, Add to Home screen; because the
+  page is served over plain http on your own Wi-Fi, Android may open it as a
+  normal browser tab instead of full screen. Add it from
+  `http://starnudge.local` so the icon works on any network the device joins.
 * **No GPS, keypad or screen needed.** The phone supplies the time; the location
   is a saved site. PiFinder's own menus stay available on the Remote page.
 * **Fits a 1 GB Raspberry Pi 4.** The 131,000-entry WDS double-star catalog is

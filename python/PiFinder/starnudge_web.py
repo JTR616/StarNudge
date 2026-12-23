@@ -27,6 +27,8 @@ interface. This module adds that interface to PiFinder's web server:
 * ``/sn/sensor``     motion sensor: status, and switching it on or off
 * ``/sn/wifi``       Wi-Fi mode (access point or client): status, and switching
 * ``/sn/update``     the installed version; looking for and installing an update
+* ``/sn/manifest.webmanifest``  name, icon and full-screen setting for a
+  phone that keeps the page on its home screen
 
 It is registered from ``Server.__init__`` the same way ``api_extensions`` is,
 and keeps its hands off the rest of the server. Everything runs in the web
@@ -1812,6 +1814,34 @@ def register_starnudge_routes(app, server_instance) -> StarNudgeWeb:
     @app.route("/starnudge")
     def sn_page_alias():
         return redirect("/go")
+
+    @app.route("/sn/manifest.webmanifest")
+    def sn_manifest():
+        # What a phone needs to keep the page on its home screen: a name, an
+        # icon and "open it without the browser's bars"
+        icons = []
+        for size in (192, 512):
+            for purpose in ("any", "maskable"):
+                icons.append(
+                    {
+                        "src": f"/images/starnudge-icon-{size}.png",
+                        "sizes": f"{size}x{size}",
+                        "type": "image/png",
+                        "purpose": purpose,
+                    }
+                )
+        manifest = {
+            "name": starnudge.PRODUCT_NAME,
+            "short_name": starnudge.PRODUCT_NAME,
+            "id": "/go",
+            "start_url": "/go",
+            "scope": "/",
+            "display": "standalone",
+            "background_color": "#000000",
+            "theme_color": "#000000",
+            "icons": icons,
+        }
+        return Response(json.dumps(manifest), content_type="application/manifest+json")
 
     @app.route("/sn/state")
     def sn_state():
